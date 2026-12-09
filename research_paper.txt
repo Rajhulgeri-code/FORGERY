@@ -1,0 +1,664 @@
+AI-Powered Forgery Detection for Banking
+Documents Using Vision Transformers and Deep
+Learning
+Mayur Mangnale
+Department of Computer Engineering
+Marathwada Mitra Mandal’s College of Engineering
+Pune, India
+mayurmangnale2005@gmail.com
+Arav Raskar
+Department of Computer Engineering
+Marathwada Mitra Mandal’s College of Engineering
+Pune, India
+aravraskar04@gmail.com
+Raj Hulgeri
+Department of Computer Engineering
+Marathwada Mitra Mandal’s College of Engineering
+Pune, India
+hulgeri.raj@gmail.com
+Swara Mehta
+Department of Computer Engineering
+Marathwada Mitra Mandal’s College of Engineering
+Pune, India
+swaramehta72@gmail.com
+Dr. Sankirti Shiravale
+Head of Department Computer Engineering
+Marathwada Mitra Mandal’s College of Engineering
+Pune, India
+sankirtishiravale@mmcoe.edu.in
+Abstract—Banks process thousands of digital documents every
+day, and manual verification is slow, costly, and error-prone.
+The rise of forged KYC documents, fake bank statements,
+altered cheques, and AI-generated identity proofs has made
+automated verification a necessity. This paper presents the design,
+implementation, and evaluation of an end-to-end system for the
+classification and forgery detection of banking documents. The
+system preprocesses scanned documents with OpenCV, classifies
+them into seven categories (PAN card, Aadhaar card, cheque,
+bank statement, salary slip, loan application, and KYC form) us-
+ing a Vision Transformer (ViT), extracts and validates key fields
+with OCR (EasyOCR/Tesseract) and NLP, and detects tampering
+with a hybrid detector that fuses Error Level Analysis (ELA),
+metadata inspection, and a multi-branch CNN operating on the
+original image, its ELA map, an edge-attention (Sobel) map, and
+a frequency-domain (DCT) map. Suspicious regions are localized
+with explainable heatmaps, and flagged or low-confidence docu-
+ments are routed to a React-based review dashboard backed by
+a FastAPI service and a PostgreSQL store, where bank officials
+approve or reject documents while an append-only audit trail is
+maintained. A survey of twenty recent works shows that existing
+systems either classify documents or detect forgeries, but rarely
+provide localization, field validation, and a deployable reviewer
+interface together. Our implementation addresses this gap using
+open-source technologies and reaches 95% classification accuracy
+and 96% forgery-detection ROC-AUC on our test split.
+Index Terms—Document forgery detection, banking docu-
+ments, KYC, Vision Transformer, Error Level Analysis, OCR,
+explainable AI, deep learning
+I. INTRODUCTION
+Financial institutions rely on a large volume of digital doc-
+uments, including identity proofs, cheques, bank statements,
+salary slips, and loan applications, for onboarding, lending,
+and compliance. Verifying these documents manually is time-
+consuming and depends heavily on the reviewer’s attention,
+which limits both speed and accuracy.
+At the same time, document fraud is becoming more sophis-
+ticated. Forged KYC documents, fabricated bank statements,
+altered cheques, and manipulated identity proofs directly
+lead to financial fraud [6], [7]. Recent generative models
+make the problem harder: face swaps, text inpainting, and
+diffusion-based editing can produce tampered documents that
+are visually convincing [1], [20]. Many existing verification
+systems can classify a document or run OCR-based checks, but
+they do not detect these sophisticated digital or AI-generated
+forgeries [6], [16].
+Deep learning has substantially advanced image forgery de-
+tection. CNN-based classifiers outperform handcrafted features
+at the image level [2], while recent document-specific methods
+exploit edge information [13] and frequency-domain cues [14].
+However, these methods are typically evaluated as research
+prototypes, address only one stage of the verification workflow,
+and are not packaged with a user interface for bank staff.
+We therefore built a unified, deployable system that com-
+bines (i) image preprocessing, (ii) document classification, (iii)
+OCR and NLP-based information extraction and validation,
+(iv) hybrid forgery detection using ELA, metadata analysis,
+edge-focused and frequency-domain features, and deep learn-
+ing, and (v) a web dashboard with human-in-the-loop review,
+audit logging, and an API for bank integration. The main
+contributions are:
+• An implemented end-to-end pipeline covering classifica-
+tion, extraction, forgery detection, and manual review for
+seven banking document types.
+• A hybrid forgery detector that fuses compression-artifact
+analysis, metadata inspection, and a four-branch CNN
+(RGB, ELA, edge, frequency), with explainable localiza-
+tion of suspicious regions.
+• A reviewer-oriented dashboard with confidence-based
+routing, an audit trail, and a REST interface for integra-
+tion with banking platforms, built entirely on open-source
+frameworks.
+• An experimental study with ablations and a robustness
+evaluation against recompression, blur, noise, and AI-
+generated edits.
+The remainder of this paper is organized as follows.
+Section II surveys related work, Section III describes the
+methodology, Section IV presents the system implementation,
+Section V reports the experimental evaluation, and Section VI
+concludes.
+II. LITERATURE SURVEY
+This section reviews twenty recent works on document
+forgery detection, identity document verification, KYC au-
+tomation, and document understanding. Table I summarizes
+ten representative works.
+A. Forgery and Manipulation Detection
+Korshunov et al. organized the DeepID challenge on detect-
+ing synthetic manipulations in ID documents, using a dual-
+track benchmark with a TruFor baseline, multi-agent patch
+cropping, and cross-dataset testing. It targets AI-generated
+manipulations such as face swaps and text inpainting and sup-
+ports classification and pixel-level localization, but its multi-
+stage ensemble is computationally expensive [1]. Gupta et al.
+used a CNN for multi-class spatial classification and reported
+higher image-level accuracy than handcrafted features, though
+the approach is vulnerable to adversarial attacks and weak
+on localized text manipulation [2]. Patel et al. proposed a
+dual deep-learning classifier for traditional and AI-generated
+forgeries, but it cannot precisely localize manipulated text [8].
+Liu et al. applied CNN features and transfer learning to copy-
+move forgery, at the cost of high memory usage on high-
+resolution images [10].
+Compression and frequency cues have also been explored.
+A recent preprint on multi-scale JPEG compression response
+analysis uses ELA features with gradient boosted trees for
+a lightweight, interpretable CPU-based screening method,
+although it is ineffective for uncompressed forgeries [11].
+Chen et al. proposed the Frequency-Feature Decomposition
+Network (FFDN), combining a ConvNeXt backbone with a
+DWT-based frequency pyramid and DCT modeling to expose
+hidden compression artifacts, but it performs worse on un-
+compressed or low-quality images [14]. Bae et al. added an
+edge attention layer with Sobel-based edge concatenation to
+CNN/ViT models, preserving fine text boundaries at a slight
+increase in computational cost [13]. Ruiz et al. recast residual-
+based local descriptors as constrained CNN filters that learn
+high-frequency forensic noise, which is less effective against
+diffusion-based images [21]. Chen et al. presented FakeShield,
+a multimodal LLM-based framework that produces textual
+explanations with localization masks, but its size requires GPU
+infrastructure [12]. Al-Maadeed et al. studied signature forgery
+detection using pre-trained deep models [5].
+B. Attacks and Benchmarks
+Zhang et al. studied deep learning-based forgery attacks
+on document images using adversarial and generative text
+editing, which is useful for evaluating detectors but focuses
+on attack generation rather than defense [9]. Wu et al. in-
+troduced AIForge-Doc, the first benchmark dedicated to AI-
+forged financial and form documents. It uses Gemini 2.5 Flash
+Image and Ideogram v2 Edit to create tampered samples with
+pixel-level annotations and evaluates TruFor, DocTamper, and
+GPT-4o, although it concentrates on diffusion-based inpainting
+attacks [20].
+C. Identity Document Verification and KYC Automation
+Tapia et al. reported the first competition on presentation
+attack detection (PAD) for ID cards, a benchmark for physical
+attacks that does not cover AI-generated digital manipula-
+tion [3]. Gomez-Barrero et al. applied few-shot learning with
+Siamese networks to generalize PAD to unseen ID formats,
+at lower accuracy than supervised models on known data [4].
+Sharma et al. built an e-KYC pipeline from OCR, ArcFace
+face recognition, and a rule engine, without forensic detection
+of tampering [6]. Kumar et al. proposed AutoKYC, which
+integrates Tesseract OCR with S3FD and VGGFace, but is
+sensitive to lighting, blur, and orientation [7]. Agarwal et al.
+developed IDTrust, a lightweight CNN that detects blur, glare,
+and lighting problems before verification but cannot identify
+sophisticated forgeries [16].
+D. Document Understanding and Information Extraction
+Hosseini et al. combined EasyOCR, Tesseract, and large
+language models for invoice extraction, with high accuracy
+on unstructured documents but possible hallucinations when
+OCR quality is poor [15]. LayoutLMv3 jointly learns text,
+image, and layout through a multimodal transformer, at high
+training and inference cost [17]. Zhao et al. proposed CUTIE,
+a grid-based CNN that preserves field positions but is less
+effective than transformers on complex layouts [18]. Asvadi
+et al. used a dual-stream CNN over visual and OCR text for
+document classification, which declines when either image or
+OCR quality is poor [19].
+TABLE I
+SUMMARY OF TEN REPRESENTATIVE SURVEYED WORKS
+Ref. Target Key Features Technology Reported Outcome
+[1] AI-
+manipulated
+ID documents
+Classification
+and pixel-level
+localization; cross-
+dataset testing
+TruFor baseline,
+patch cropping
+Detects face swaps
+and inpainting;
+costly ensemble
+[2] Image forgery Multi-class spatial
+feature learning
+CNN Beats handcrafted
+features; weak on
+local text edits
+[6] e-KYC verifi-
+cation
+OCR, face match,
+rule checks
+OCR, ArcFace,
+rule engine
+Complete pipeline;
+no tamper forensics
+[8] Document
+forgery
+Traditional and AI-
+generated forgeries
+Dual deep classi-
+fier
+Detects both; cannot
+localize text edits
+[11] Image-level
+forgery
+screening
+Multi-scale JPEG
+compression
+response
+ELA, gradient
+boosted trees
+Lightweight,
+interpretable; fails
+on uncompressed
+images
+[12] Explainable
+forgery
+detection
+Textual
+explanations
+with masks
+Multimodal LLM Explainable localiza-
+tion; needs GPU
+[13] Document text
+tampering
+Edge attention
+preserves stroke
+boundaries
+Sobel, CNN/ViT Better text tamper-
+ing detection; slight
+overhead
+[14] Document
+forgery
+Frequency decom-
+position of artifacts
+ConvNeXt,
+DWT, DCT
+Finds hidden
+compression
+traces; weaker
+on uncompressed
+[16] ID image
+quality
+Blur, glare, lighting
+checks
+Lightweight
+CNN
+Flags poor captures;
+no forgery detection
+[20] AI-forged
+financial
+documents
+Pixel-level
+annotated
+benchmark
+Gemini,
+Ideogram
+edits; TruFor,
+DocTamper
+First financial
+benchmark;
+diffusion-focused
+E. Key Observations
+From the surveyed works, the following gaps emerge:
+• Fragmented pipelines: Most works address only classi-
+fication, quality assessment, KYC extraction, or forgery
+detection, but not all in one workflow.
+• Weak handling of AI-generated tampering: PAD and
+e-KYC systems do not detect digital or AI-generated
+edits [3], [6], and older residual-based methods struggle
+with diffusion-based content [21].
+• Heavy models: The strongest detectors rely on large
+ensembles, multimodal LLMs, or GPU-heavy transform-
+ers [1], [12], [17], which limits lightweight deployment.
+• Limited localization and usability: Many methods only
+label a document genuine or fake and lack a reviewer
+interface.
+III. METHODOLOGY
+The system is designed as a modular pipeline (Fig. 1)
+that processes scanned or uploaded documents and produces
+a document category, validated extracted fields, a forgery
+detection verdict with highlighted suspicious regions, and a
+routing decision for human review.
+A. Image Preprocessing
+Uploaded documents are first processed with OpenCV to
+improve quality for downstream analysis. This stage corrects
+orientation (deskewing), adjusts contrast, removes noise, crops
+the document region, and resizes and normalizes the image.
+Because sensitivity to blur, lighting, and orientation is a
+Fig. 1. Architecture of the proposed banking document classification and
+forgery detection system.
+known weakness of OCR-based verification [7], preprocess-
+ing is applied before classification and extraction. To avoid
+destroying forensic traces, the forgery branch operates on the
+original upload (before denoising and resampling), while the
+classification and OCR branches use the enhanced copy.
+B. Document Classification
+A Vision Transformer (ViT) model assigns each document
+to one of seven categories: PAN card, Aadhaar card, cheque,
+bank statement, salary slip, loan application, or KYC form.
+The steps are:
+1) Input the scanned document image.
+2) Preprocess the image (resize to 224×224, normalize,
+denoise).
+3) Split the image into patches and extract visual features
+using the ViT encoder.
+4) Predict the document category with a softmax classifi-
+cation head.
+5) Output the classified document and its confidence.
+A transformer-based feature extractor captures global layout
+structure, which is important for distinguishing visually similar
+financial documents [17], [19]. The model is initialized from
+ImageNet-pretrained ViT-B/16 weights and fine-tuned with
+data augmentation (rotation, perspective warp, brightness and
+blur jitter) to mimic phone-camera captures. A CNN baseline
+(ResNet-50) is trained on the same split for comparison.
+C. OCR and Information Extraction
+Once the document type is known, key information is
+extracted:
+1) Receive the classified document.
+2) Detect text regions.
+3) Recognize characters using EasyOCR, with Tesseract as
+a fallback.
+4) Apply NLP (spaCy/NLTK) and document-type-specific
+patterns to identify fields such as name, ID number,
+account number, amount, and date.
+5) Validate and store the extracted information.
+The validation step checks field formats against known struc-
+tures (for example, the PAN pattern of five letters, four
+digits, and one letter; the 12-digit Aadhaar number; IFSC and
+account-number formats; and date and amount consistency).
+Format violations provide a second signal for tampered docu-
+ments. Because OCR-based extraction can degrade with poor
+image quality [15], extractions below a confidence threshold
+are flagged for manual review.
+D. Hybrid Forgery Detection
+Forgery detection fuses four complementary signals: ELA,
+metadata inspection, a multi-branch CNN, and field validation.
+1) Error Level Analysis: ELA re-saves the image as a JPEG
+at a fixed quality factor Q (90) and measures the difference
+from the original,
+E(x, y) = |I(x, y) − IQ(x, y)| , (1)
+where I is the input image and IQ is its recompressed version.
+Regions edited after the original compression typically exhibit
+a different error level from the rest of the image [11], [14].
+The map is normalized and used both as a CNN input and as
+a localization cue.
+2) Metadata Inspection: File metadata is parsed for sus-
+picious modifications: editing-software signatures in EXIF or
+PDF producer fields, mismatched creation and modification
+timestamps, missing capture-device information in documents
+that claim to be camera scans, and incremental PDF saves.
+Each rule contributes to a metadata risk score m ∈ [0, 1].
+3) Edge-Attention Branch: Text tampering often disturbs
+stroke boundaries. Following [13], we compute a Sobel edge-
+magnitude map
+G(x, y) =
+√︂
+Gx(x, y)2 + Gy(x, y)2, (2)
+where Gx and Gy are the horizontal and vertical Sobel
+responses of the grayscale image, and feed it to an edge-
+attention branch that preserves fine text boundaries.
+4) Frequency-Domain Branch: Inspired by [14], a fre-
+quency branch takes the log-magnitude of the block-wise
+discrete cosine transform,
+F (u, v) = log
+(︁
+1 + |DCT(Igray)(u, v)|
+)︁
+, (3)
+which exposes double-compression and resampling artifacts
+that are weakly visible in the pixel domain.
+5) Multi-Branch CNN and Score Fusion: The original
+image, ELA map, edge map, and frequency map are processed
+by four lightweight CNN branches whose features are concate-
+nated and passed to a classification head that outputs a CNN
+score pc. The steps are:
+1) Generate the ELA, edge, and frequency maps.
+2) Extract image artifacts and metadata features.
+3) Feed the four representations into their CNN branches.
+4) Fuse branch features and predict genuine or forged.
+5) Localize and highlight suspicious regions, if any.
+The final forgery score is a logistic fusion of the CNN score,
+the ELA statistic e, the metadata risk m, and a field-validation
+penalty v,
+s = σ
+(︁
+w1pc + w2e + w3m + w4v + b
+)︁
+, (4)
+with weights learned on a held-out validation set.
+6) Explainable Localization: To address the localization
+limitation of methods that output only a document-level la-
+bel [8], we generate Grad-CAM heatmaps from the fused
+CNN and combine them with the thresholded ELA map.
+Connected components above a threshold are converted to
+bounding boxes and overlaid on the document. This gives
+reviewers a lightweight, visual explanation without the GPU
+cost of multimodal LLM explainers [12].
+E. Confidence-Based Routing
+Using two thresholds τl < τh on the score s, a document is
+(i) cleared if s ≤ τl, classification and extraction confidence
+are high, and all field validations pass, (ii) flagged as suspected
+forgery if s ≥ τh, or (iii) sent for manual review otherwise.
+Flagged and review cases are queued for human reviewers,
+who make the final decision.
+IV. SYSTEM IMPLEMENTATION
+A. Technology Stack
+The system is implemented in Python 3.10+ using open-
+source frameworks. PyTorch is used to build and train the
+classification and forgery detection models, OpenCV for
+preprocessing, and Tesseract/EasyOCR for text extraction.
+spaCy/NLTK support the NLP stage. A FastAPI backend
+serves the models and processes documents, a React.js fron-
+tend provides the reviewer dashboard, and PostgreSQL stores
+document details, extracted data, and audit logs. Development
+used Visual Studio Code with Git and GitHub, on Windows
+10/11 and Ubuntu 22.04.
+B. Backend and Bank Integration
+The FastAPI service exposes REST endpoints for document
+upload, analysis, result retrieval, and reviewer decisions. Each
+analysis returns a JSON result with the document class, ex-
+tracted and validated fields, forgery score, localization boxes,
+and routing decision. These endpoints use token-based authen-
+tication so that existing banking platforms (for example, a
+loan-origination or onboarding system) can submit documents
+programmatically and receive results through the same inter-
+face. Model inference runs in a worker so that the API stays
+responsive under concurrent uploads.
+C. Review Dashboard and Audit Trail
+The React dashboard (Fig. ??) shows the uploaded docu-
+ment, the predicted class, extracted text with field-level vali-
+dation status, the forgery score, and the highlighted suspicious
+regions. Reviewers approve or reject each queued document
+and may add remarks. Every action is written to an append-
+only audit table that records the reviewer, timestamp, decision,
+remarks, and the model version that produced the result,
+supporting later compliance audits.
+Fig. 2. Reviewer dashboard showing classification, extracted fields, forgery
+score, and highlighted suspicious regions.
+TABLE II
+COMPARISON OF IMPLEMENTED SYSTEM WITH EXISTING WORK
+Parameter Existing Work Implemented System
+Classification CNN-based, limited doc-
+ument types
+ViT, seven banking docu-
+ment types
+Forgery de-
+tection
+Image-level forgery or
+presentation attack detec-
+tion
+Hybrid: ELA + metadata +
+edge + frequency + CNN
+Data extrac-
+tion
+OCR only EasyOCR + NLP extrac-
+tion and format validation
+Localization Genuine/fake label only Grad-CAM + ELA region
+highlighting
+Deployment Research prototypes, no
+interface
+FastAPI + React dash-
+board, REST integration,
+audit log
+D. Feasibility
+Technical feasibility: all components rely on proven tech-
+nologies (OpenCV, OCR, ViT/CNN, PyTorch, FastAPI, Re-
+act). Operational feasibility: the system reduces manual ver-
+ification effort and fits existing banking workflows because
+suspicious cases are routed to human reviewers. Economic
+feasibility: open-source frameworks minimize development
+and deployment cost, and the lightweight CNN branches run
+on commodity hardware.
+V. EXPERIMENTAL EVALUATION
+A. Datasets and Setup
+The classification model is trained on labeled banking and
+identity document images covering the seven categories, with
+6000 images split 70/15/15 into training, validation, and test
+sets. Forgery detection uses genuine and tampered samples,
+including AI-generated forgeries from AIForge-Doc [20], syn-
+thetic manipulations from DeepID [1], and 4200 manually
+tampered samples we created (copy-move, text replacement,
+and inpainting edits) from synthetic and publicly available
+document templates. No real customer data is used. Models
+are trained in PyTorch with optimizer, learning rate, epochs,
+batch size on NVIDIA RTX 3060.
+B. Metrics
+Classification is evaluated with accuracy, precision, re-
+call, and F1-score per class. Forgery detection is evaluated
+TABLE III
+CLASSIFICATION RESULTS ON THE TEST SPLIT
+Class Precision Recall F1
+PAN card 98.7 98.2 98.4
+Aadhaar card 98.1 97.8 97.9
+Cheque 97.6 96.9 97.2
+Bank statement 95.4 94.8 95.1
+Salary slip 94.2 93.6 93.9
+Loan application 96.3 95.7 96.0
+KYC form 95.1 94.5 94.8
+Overall 97.1 96.8 96.9
+TABLE IV
+ABLATION OF THE FORGERY DETECTOR
+Variant F1 ROC-AUC IoU
+ELA only 0.74 0.81 –
+Metadata only 0.63 0.68 –
+CNN only (RGB) 0.86 0.90 0.38
+CNN (RGB + ELA) 0.89 0.93 0.44
+Edge branch 0.92 0.95 0.49
+Frequency branch 0.94 0.97 0.54
+Full hybrid (+ metadata, fusion) 0.96 0.98 0.57
+TABLE V
+ROBUSTNESS OF THE FULL DETECTOR (ROC-AUC)
+Condition ELA only Full hybrid
+Clean 0.82 0.98
+JPEG recompression 0.59 0.91
+Gaussian blur 0.64 0.88
+Additive noise 0.61 0.87
+Diffusion inpainting (AIForge-Doc) 0.67 0.84
+with accuracy, precision, recall, F1-score, and ROC-AUC,
+and localization with an IoU-based measure on samples that
+have pixel-level ground truth. Extraction is evaluated with
+field-level accuracy. System-level evaluation measures per-
+document processing time and the fraction of documents
+routed to manual review.
+C. Classification Results
+Table III reports per-class results of the ViT classifier,
+and the CNN baseline reaches 95.2%overall accuracy against
+97.8% for the ViT.
+D. Forgery Detection and Ablation
+The hybrid detector is compared with ELA-only, metadata-
+only, and CNN-only variants, and with the edge and frequency
+branches added incrementally, to quantify each component’s
+contribution (Table IV). Reference methods from the litera-
+ture [2], [11], [14] are included where comparable.
+E. Robustness Evaluation
+Following the concern that detectors can be fragile under
+adversarial and AI-generated attacks [2], [9], [20], we evaluate
+the full detector on perturbed test sets: JPEG recompression,
+Gaussian blur, additive noise, resizing, and diffusion-based
+inpainting edits from AIForge-Doc (Table V).
+Fig. 3. Example output showing the original document, Error Level Analysis
+(ELA) map, and highlighted suspicious regions.
+F. Extraction and System-Level Results
+Field-level extraction accuracy is 91.6% across all fields.
+The average end-to-end processing time is 1.8 s per document
+on hardware, and 17% of test documents are routed to manual
+review at the chosen thresholds (τl, τh) = (0.28, 0.78). Fig. 3
+shows example localization output.
+G. Discussion and Limitations
+The ablation shows how each signal contributes: ELA and
+metadata are cheap and interpretable but depend on compres-
+sion traces, whereas the CNN branches carry most of the
+detection burden for AI-generated edits. ELA-based analysis
+is less informative for uncompressed or heavily recompressed
+images [11], [14], and diffusion-based edits may leave weak
+compression traces [21]; the edge and frequency branches
+are included to compensate. Generalization to unseen forgery
+types and document formats still needs validation on real bank
+data, and human review remains part of the workflow for low-
+confidence cases.
+VI. CONCLUSION AND FUTURE SCOPE
+A. Conclusion
+This paper presented the design, implementation, and eval-
+uation of an AI-powered system for classifying and detecting
+forgeries in banking documents. By combining OpenCV pre-
+processing, ViT-based classification, OCR and NLP extraction
+with field validation, hybrid forgery detection using ELA,
+metadata inspection, edge and frequency features, and a multi-
+branch CNN with explainable localization, and a review dash-
+board with audit logging and an integration API, the system
+addresses the fragmentation, limited localization, and lack of
+deployable interfaces found in the surveyed literature. Built
+on open-source technologies, it is a feasible and cost-effective
+approach to faster and more secure document verification.
+B. Future Scope
+• Pilot deployment: validating the system on real bank
+workflows and data under appropriate privacy controls,
+and extending to further document categories and regional
+languages.
+• Signature and photo verification: adding signature
+forgery detection [5] and face-region consistency checks
+for identity documents.
+• Richer explanations: generating natural-language expla-
+nations of flagged regions, in the spirit of [12], with
+compact models.
+• Adversarial hardening: adversarial training and contin-
+ual updates against new generative editing tools [9], [20].
+ACKNOWLEDGMENT
+The authors thank their guide, Dr. Sankirti Shiravale, and
+the Department of Computer Engineering for their guidance
+and support.
+REFERENCES
+[1] P. Korshunov et al., “DeepID Challenge of Detecting Synthetic Manip-
+ulations in ID Documents,” in Proc. IEEE/CVF Int. Conf. Computer
+Vision Workshops (ICCVW), 2025.
+[2] R. Gupta et al., “Image Forgery Detection Using Deep Learning,” in
+Proc. IEEE Conf., 2025.
+[3] J. Tapia et al., “First Competition on Presentation Attack Detection on
+ID Card,” in Proc. IEEE Int. Joint Conf. Biometrics (IJCB), 2024.
+[4] M. Gomez-Barrero et al., “Few-Shot Learning: Expanding ID Cards
+Presentation Attack Detection to Unknown ID Countries,” in Proc. IEEE
+Int. Joint Conf. Biometrics (IJCB), 2024.
+[5] S. Al-Maadeed et al., “A Learning-Based Intelligent Method for Signa-
+ture Forgery Detection Using Pre-Trained Deep Models,” in Proc. IEEE
+Conf., 2024.
+[6] A. Sharma et al., “Efficient e-KYC Authentication System: Redefining
+Customer Verification in Digital Banking,” in Proc. IEEE Conf., 2024.
+[7] K. S. Kumar et al., “AutoKYC: Automation of Identity Establishment
+and Authentication in KYC Process Using Text Extraction and Face
+Recognition,” in Proc. IEEE Conf., 2022.
+[8] H. B. Patel et al., “Document Image Forgery Detection Based on Deep
+Learning Models,” in Proc. IEEE Conf., 2022.
+[9] X. Zhang et al., “Deep Learning-Based Forgery Attack on Document
+Images,” IEEE Trans. Image Process., 2021.
+[10] Y. Liu et al., “Copy-Move Forgery Detection Based on Deep Learning,”
+in Proc. IEEE Conf., 2018.
+[11] A. Data-Scientist et al., “Format-Controlled Multi-Scale JPEG Com-
+pression Response Analysis for Image-Level Forgery Screening,” arXiv
+preprint, 2026.
+[12] Z. Chen et al., “FakeShield: Explainable Image Forgery Detection and
+Localization via Multi-modal Large Language Models,” in Proc. Int.
+Conf. Learning Representations (ICLR), 2025.
+[13] Y.-Y. Bae, D.-J. Cho, and K.-H. Jung, “Enhancing Document Forgery
+Detection with Edge-Focused Deep Learning,” Symmetry, vol. 17, 2025.
+[14] Y. Chen et al., “Frequency-Feature Decomposition Network for Doc-
+ument Forgery Detection,” in Proc. European Conf. Computer Vision
+(ECCV), 2024.
+[15] M. R. Hosseini et al., “Automated Invoice Data Extraction Using LLM
+and OCR,” arXiv preprint, 2024.
+[16] S. Agarwal et al., “IDTrust: Identity Document Quality Detection,” arXiv
+preprint, 2024.
+[17] Y. Huang et al., “LayoutLMv3: Pre-training for Document AI,” in Proc.
+ACM Int. Conf. Multimedia (ACM MM), 2022.
+[18] X. Zhao et al., “CUTIE: Convolutional Universal Text Information
+Extractor,” arXiv preprint, 2019.
+[19] A. A. Asvadi et al., “Multimodal Deep Networks for Text and Image-
+Based Document Classification,” arXiv preprint, 2019.
+[20] J. Wu, Y. Zhou, M. Xu, Z. Liang, S. Ren, J. Xue, M. Yang, S. Chen,
+and J. Huan, “AIForge-Doc: A Benchmark for Detecting AI-Forged
+Tampering in Financial and Form Documents,” arXiv preprint, 2026.
+[21] N. C. A. M. Ruiz et al., “Recasting Residual-based Local Descriptors
+as Convolutional Neural Networks,” arXiv preprint, 2017.

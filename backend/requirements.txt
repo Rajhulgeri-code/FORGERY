@@ -1,0 +1,38 @@
+# Core Web & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+python-jose[cryptography]>=3.3.0
+httpx>=0.27.0
+
+# Database (PostgreSQL primary + SQLite local fallback)
+sqlalchemy>=2.0.30
+psycopg2-binary>=2.9.9
+
+# Computer Vision & Image Forensics
+opencv-python-headless>=4.10.0
+numpy>=1.26.4,<2.2.0
+scipy>=1.13.0
+Pillow>=10.3.0
+scikit-learn>=1.5.0
+scikit-image>=0.23.0
+
+# Deep Learning (ViT-B/16, ResNet-50, 4-Branch Hybrid CNN)
+torch>=2.3.0
+torchvision>=0.18.0
+timm>=1.0.7
+
+# OCR & PDF Inspection
+easyocr>=1.7.1
+pytesseract>=0.3.10
+pymupdf>=1.24.0
+pypdf>=4.2.0
+
+# NLP & Validation
+spacy>=3.7.5
+nltk>=3.8.1
+
+# Testing
+pytest>=8.2.0

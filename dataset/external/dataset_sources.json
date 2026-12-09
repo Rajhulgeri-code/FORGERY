@@ -1,0 +1,11 @@
+{
+  "datasets": {
+    "casia_v2": {
+      "source": "Kaggle - CASIA 2.0 Image Tampering Detection Dataset",
+      "license": "Unknown; review Kaggle dataset terms",
+      "downloaded": false,
+      "note": "Download is not a ZIP archive (authentication or access may be required)"
+    }
+  },
+  "external_root": "D:\\FORGERY\\dataset\\external"
+}
