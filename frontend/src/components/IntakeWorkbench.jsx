@@ -1,9 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { FileText, Loader2, Sparkles, UploadCloud } from 'lucide-react';
+import { FileText, Loader2, UploadCloud } from 'lucide-react';
 import { api } from '../api/client';
 import DocumentInspector from './DocumentInspector';
 
-function riskPill(routing) {
+function riskPill(routing, prototypeMode, reviewStatus) {
+  if (prototypeMode && reviewStatus === 'PENDING') {
+    return 'bg-amber-50 text-amber-700 border-amber-200';
+  }
   if (routing === 'CLEARED') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
   if (routing === 'FLAGGED_FORGERY') return 'bg-rose-50 text-rose-700 border-rose-200';
   return 'bg-amber-50 text-amber-700 border-amber-200';
@@ -11,11 +14,12 @@ function riskPill(routing) {
 
 export default function IntakeWorkbench({
   documents,
-  samples,
   selectedDoc,
   onSelectDoc,
   onUploaded,
   onDecisionSubmitted,
+  canReview,
+  prototypeMode = false,
 }) {
   const fileInputRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -28,19 +32,6 @@ export default function IntakeWorkbench({
     setBusyLabel(`Analyzing ${files[0].name}...`);
     try {
       const result = await api.uploadDocument(files[0]);
-      onUploaded(result);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusyLabel('');
-    }
-  };
-
-  const handleSample = async (name) => {
-    setError('');
-    setBusyLabel(`Running pipeline on ${name}...`);
-    try {
-      const result = await api.analyzeSample(name);
       onUploaded(result);
     } catch (e) {
       setError(e.message);
@@ -91,7 +82,11 @@ export default function IntakeWorkbench({
               <div className="flex flex-col items-center gap-2 py-2">
                 <Loader2 className="w-7 h-7 text-[#144535] animate-spin" />
                 <div className="text-[12.5px] font-medium text-[#144535]">{busyLabel}</div>
-                <div className="text-[11px] text-[#66736D]">Running OpenCV → ViT → EasyOCR → 4-Branch CNN</div>
+                <div className="text-[11px] text-[#66736D]">
+                  {prototypeMode
+                    ? 'Generating OCR, forensic maps, and any available experimental model previews'
+                    : 'Running OpenCV → ViT → EasyOCR → 4-Branch CNN'}
+                </div>
               </div>
             ) : (
               <div className="flex flex-col items-center gap-2">
@@ -110,34 +105,6 @@ export default function IntakeWorkbench({
             </div>
           )}
 
-          {/* One-Click Synthetic Test Suite */}
-          {samples && samples.length > 0 && (
-            <div className="mt-4 pt-3.5 border-t border-[#EFF1ED]">
-              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[#4A5751] mb-2">
-                <Sparkles className="w-3.5 h-3.5 text-[#144535]" />
-                Quick Test Samples (Synthetic Banking Docs)
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {samples.map((name) => {
-                  const isForged = name.includes('forged');
-                  return (
-                    <button
-                      key={name}
-                      disabled={Boolean(busyLabel)}
-                      onClick={() => handleSample(name)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition disabled:opacity-50 ${
-                        isForged
-                          ? 'bg-rose-50/70 border-rose-200 text-rose-800 hover:bg-rose-100/80'
-                          : 'bg-[#F4F7F4] border-[#DCE3DC] text-[#283B32] hover:bg-[#E7EFE9]'
-                      }`}
-                    >
-                      {name.replace(/\.(jpg|png)$/i, '').replaceAll('_', ' ')}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* Recent Uploads History */}
@@ -154,6 +121,8 @@ export default function IntakeWorkbench({
             <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-1">
               {documents.map((d) => {
                 const active = selectedDoc?.id === d.id;
+                const unvalidated = prototypeMode || d.forgery_verdict === 'UNAVAILABLE' || !d.predicted_class;
+                const hasPreview = Boolean(d.predicted_class) || d.forgery_verdict === 'PROTOTYPE_SCORE';
                 return (
                   <button
                     key={d.id}
@@ -169,12 +138,20 @@ export default function IntakeWorkbench({
                       <div className="min-w-0">
                         <div className="text-[12.5px] font-semibold text-[#111815] truncate">{d.filename}</div>
                         <div className="text-[11px] text-[#616E68]">
-                          {d.predicted_class || d.status} · s={(d.fused_score_s ?? 0).toFixed(2)}
+                          {unvalidated
+                            ? hasPreview
+                              ? `Experimental preview · ${d.predicted_class || 'forgery score'}`
+                              : 'Model preview unavailable · forensic maps only'
+                            : `${d.predicted_class || d.status} · s=${(d.fused_score_s ?? 0).toFixed(2)}`}
                         </div>
                       </div>
                     </div>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${riskPill(d.routing_decision)}`}>
-                      {d.routing_decision || d.status}
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${riskPill(d.routing_decision, unvalidated, d.review_status)}`}>
+                      {unvalidated && d.review_status === 'PENDING'
+                        ? 'REVIEW REQUIRED'
+                        : d.review_status !== 'PENDING'
+                        ? `REVIEWED: ${d.review_status}`
+                        : d.routing_decision || d.status}
                     </span>
                   </button>
                 );
@@ -186,7 +163,12 @@ export default function IntakeWorkbench({
 
       {/* Right Inspector Column (8 cols) */}
       <div className="lg:col-span-8">
-        <DocumentInspector doc={selectedDoc} onDecisionSubmitted={onDecisionSubmitted} />
+        <DocumentInspector
+          doc={selectedDoc}
+          onDecisionSubmitted={onDecisionSubmitted}
+          canReview={canReview}
+          prototypeMode={prototypeMode}
+        />
       </div>
     </div>
   );

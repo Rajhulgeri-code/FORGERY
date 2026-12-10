@@ -16,12 +16,6 @@ from backend.app.config import settings
 
 
 DATASETS = {
-    "synthetic_cards": {
-        "source": "Local VeriDoc synthetic generator",
-        "url": "",
-        "destination": "synthetic_cards",
-        "license": "Generated locally by this project",
-    },
     "casia_v2": {
         "source": "Kaggle public mirror - sophatvathana/casia-dataset (CASIA v1/v2 mirror)",
         "url": "https://www.kaggle.com/api/v1/datasets/download/sophatvathana/casia-dataset",
@@ -45,12 +39,6 @@ DATASETS = {
         "url": "https://www.kaggle.com/api/v1/datasets/download/saifkhichi96/bank-checks-signatures-segmentation-dataset",
         "destination": "bank_checks_segmentation",
         "license": "CC0: Public Domain",
-    },
-    "synthetic_cheques": {
-        "source": "Local VeriDoc synthetic cheque generator",
-        "url": "",
-        "destination": "synthetic_cheques",
-        "license": "Generated locally by this project",
     },
 }
 
@@ -89,12 +77,6 @@ def download_external_datasets(names: list[str] | None = None) -> dict:
         meta = DATASETS[name]
         destination = external_root / meta["destination"]
         entry = {"source": meta["source"], "license": meta["license"], "downloaded": False}
-        if not meta["url"]:
-            entry["downloaded"] = destination.exists()
-            entry["note"] = "Generated locally; run dataset_gen.py"
-            report["datasets"][name] = entry
-            continue
-
         if any(destination.rglob("*")):
             entry["downloaded"] = True
             entry["note"] = "Already extracted"

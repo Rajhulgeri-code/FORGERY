@@ -1,0 +1,26 @@
+{
+  "source": "procedurally generated local fallback; synthetic only",
+  "data_type": "synthetic",
+  "license": "locally generated",
+  "labels_verified": false,
+  "intended_use_authorized": false,
+  "split_strategy": "source_disjoint",
+  "source_disjoint_verified": false,
+  "classes": [
+    "PAN card",
+    "Aadhaar card",
+    "Cheque",
+    "Bank statement",
+    "Salary slip",
+    "Loan application",
+    "KYC form"
+  ],
+  "images": 7000,
+  "split_counts": {
+    "train": 4900,
+    "val": 1050,
+    "test": 1050
+  },
+  "identifier_policy": "invalid placeholders only; government agency and bank names replaced with generic test labels",
+  "validation_scope": "synthetic-only; not evidence of real-world document classification performance"
+}

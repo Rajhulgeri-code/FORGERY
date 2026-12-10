@@ -1,11 +1,283 @@
 {
   "datasets": {
     "casia_v2": {
-      "source": "Kaggle - CASIA 2.0 Image Tampering Detection Dataset",
+      "source": "User-supplied local CASIA archive; Kaggle mirror download endpoint returned HTTP 404",
       "license": "Unknown; review Kaggle dataset terms",
+      "downloaded": true,
+      "genuine_images": 7491,
+      "tampered_images": 5123,
+      "local_archive": "dataset/external/casia_v2.zip",
+      "local_archive_size_bytes": 2907701248,
+      "usable": false,
+      "note": "Archive is present but zipfile validation fails because the end-of-central-directory record is missing; the extracted casia_v2 directory is empty. User reports authorization for intended use, but upstream terms remain unverified. Natural-image forgery data, not document classification."
+    },
+    "casia_v2_fake_subset": {
+      "source": "Hugging Face - KhangTruong/Casia-v2.0-Fake",
+      "url": "https://huggingface.co/datasets/KhangTruong/Casia-v2.0-Fake",
+      "license": "CC BY-SA 4.0",
       "downloaded": false,
-      "note": "Download is not a ZIP archive (authentication or access may be required)"
+      "tampered_images": 5123,
+      "note": "Tampered-only images with masks; no genuine split. Not downloaded or used because it cannot train the seven-way document classifier."
+    },
+    "idrbt_cheques": {
+      "source": "Kaggle - IDRBT Cheque Image Dataset",
+      "license": "Kaggle mirror metadata varies: one mirror says Apache 2.0; original IDRBT terms do not state a license",
+      "downloaded": true,
+      "images": 112,
+      "annotation_format": "YOLO object-detection labels",
+      "local_path": "dataset/external/idrbt_cheques",
+      "note": "Present locally with 112 cheque images and field boxes for IssueBank, ReceiverName, AcNo, Amt, ChqNo, DateIss, and Sign. These are field labels, not genuine/forged document labels. User reports authorization for intended use; mirror licensing does not establish rights to underlying scans. Cheque-only."
+    },
+    "signature_verification": {
+      "source": "Kaggle - akashgundu/signature-verification-dataset",
+      "url": "https://www.kaggle.com/datasets/akashgundu/signature-verification-dataset",
+      "license": "Unknown; review Kaggle dataset terms",
+      "downloaded": true,
+      "images": 14626,
+      "genuine_signature_examples": 7313,
+      "forged_signature_examples": 7313,
+      "signer_ids": 686,
+      "local_path": "dataset/external/signature_verification",
+      "user_confirmed_authorization": true,
+      "experimental_evaluation": "Separate signer-disjoint signature-crop experiment only; not connected to document models",
+      "note": "Local image inventory verified 14,626 JPGs (7,313 genuine and 7,313 forged) across 686 paired signer folders; two non-image files are excluded. User confirms permission for this project's use; upstream Kaggle license remains Unknown. These are cropped signatures, not full cheque/document images. They are used only for a separate signer-disjoint experiment and do not train or validate document classification or document forgery."
+    },
+    "ssbi_signature": {
+      "source": "DFKI-AV - Enhanced Bank Check Security / Synthetic Signature Bankcheck Images (SSBI)",
+      "url": "https://github.com/dfki-av/bank-check-security",
+      "download_url": "https://github.com/dfki-av/bank-check-security/releases/download/v1.0.0/ssbi-dataset-v1.0.0.zip",
+      "license": "CC BY-NC 4.0",
+      "downloaded": false,
+      "images": 4360,
+      "genuine_signature_examples": 3360,
+      "forged_signature_examples": 1000,
+      "signers": 19,
+      "reported_archive_size_bytes": 784286692,
+      "note": "Exact source verified from the URL supplied by the user. Despite realistic check layouts, the dataset is explicitly synthetic, with signature and field-detection labels; it is not a real-document forgery corpus or seven-class classifier dataset. User reports authorization, but CC BY-NC 4.0 restricts commercial use absent separate permission. Not downloaded or used."
+    },
+    "synthetic_cards": {
+      "source": "Synthetic Cards Dataset (named in supplied screenshot)",
+      "license": "Not assessed",
+      "downloaded": false,
+      "note": "The screenshot's exact source URL could not be identified. A different MIT-licensed Egyptian ID-card dataset was found but does not match these labels and was not used."
+    },
+    "synthetic_cheques": {
+      "source": "Hugging Face - jaganadhg/cheque-synthetic-images (possible screenshot source)",
+      "url": "https://huggingface.co/datasets/jaganadhg/cheque-synthetic-images",
+      "license": "Apache 2.0",
+      "downloaded": false,
+      "note": "The dataset is under 1,000 images and intended for cheque field object detection, not document classification. Its card says fields were cut from real cheques, so it was not downloaded or used."
+    },
+    "synthetic_id_alternative": {
+      "source": "Kaggle - Synthetic Egyptian ID cards (not the screenshot's Indian card dataset)",
+      "url": "https://www.kaggle.com/datasets/mg31415/synthetic-egyptian-id-cards",
+      "license": "MIT",
+      "downloaded": false,
+      "note": "A different national ID dataset; it does not supply the screenshot's PAN/Aadhaar/passport/driving-license/voter-ID labels and was not used."
+    },
+    "official_doctamper": {
+      "source": "Official DocTamper CVPR 2023 dataset",
+      "url": "https://github.com/qcf-568/DocTamper",
+      "license": "Restricted to non-commercial university/research use; application and access approval required",
+      "downloaded": false,
+      "note": "Not downloaded: access is gated and the published terms do not permit general/commercial use. It is tampered-text data, not seven-class Indian document classification."
+    },
+    "hackathon_doctamper_receipts": {
+      "source": "CIT Hackathon PS13 document-tampering dataset",
+      "url": "https://huggingface.co/datasets/Tarakeshwaran/CIT_Hackathon_PS13_doctamper",
+      "license": "Other; dataset card limits use to the event and non-commercial work with attribution; underlying Find It Again license is unstated",
+      "downloaded": false,
+      "note": "Not downloaded: terms do not establish production use rights, and the set is receipt-focused rather than the target identity/banking classes."
+    },
+    "bank_statement_images_unverified": {
+      "source": "Hugging Face - Receipts, Invoices & Bank Statements Dataset",
+      "url": "https://huggingface.co/datasets/devpatel18042004/receipts-invoices-bank-statements",
+      "license": "Unspecified",
+      "downloaded": false,
+      "note": "The dataset card claims 150,000 images, but has no license metadata and the Hub reports no supported data files. Not downloaded or used."
+    },
+    "synthetic_classifier_fallback": {
+      "source": "Locally generated, visibly watermarked prototype corpus",
+      "license": "Locally generated",
+      "downloaded": false,
+      "generated": true,
+      "training_used": true,
+      "images": 7000,
+      "note": "1,000 per configured class with invalid placeholder identifiers; split 4,900/1,050/1,050. ViT and ResNet were trained on this corpus only; holdout metrics do not measure real-document performance."
+    },
+    "synthetic_forgery_prototype": {
+      "source": "Locally generated copy-move edits of visibly watermarked synthetic classification images",
+      "license": "Locally generated",
+      "generated": true,
+      "training_used": true,
+      "images": 2100,
+      "split": "1400 train / 350 validation / 350 test",
+      "note": "Includes paired genuine and copy-move examples with localization masks. No real-document forgery validation was performed; test metrics measure only this synthetic generation process."
+    },
+    "bank_checks_segmentation": {
+      "source": "Kaggle - BCSD Bank Checks Segmentation Database",
+      "license": "CC0: Public Domain (verify source terms)",
+      "downloaded": true,
+      "images": 316,
+      "local_path": "dataset/external/bank_checks_segmentation",
+      "note": "Present locally; bank-check segmentation images, not seven-class document classification or authenticity labels."
+    },
+    "mendeley_synthetic_aadhaar": {
+      "source": "Mendeley Data - Custom-Generated Synthetic Aadhar Card Dataset for Robust Identity Authentication Research",
+      "url": "https://data.mendeley.com/datasets/wk6n8fhx3c",
+      "license": "CC BY 4.0",
+      "downloaded": false,
+      "images": 1000,
+      "note": "Explicitly synthetic fake Aadhaar images with dummy details, 200 templates, and front/back variations. The identified record lists Syeda Bibi Javeriya and Akkamahadevi Women's University, not NIAID. Not used for real-document validation."
+    },
+    "idrbt_official_cheque_download": {
+      "source": "IDRBT official Cheque Image Dataset",
+      "url": "https://www.idrbt.ac.in/idrbt-cheque-image-dataset/",
+      "download_url": "https://www.idrbt.ac.in/wp-content/uploads/2022/07/IDRBT_Cheque_Image_Dataset.zip",
+      "license": "No explicit license found on the official page; user reports authorization for intended use; citation requested",
+      "downloaded": false,
+      "images": 112,
+      "note": "Official page describes 112 cheque leaves from four Indian banks, annotated by volunteer handwriting/pen combinations for pen-ink differentiation. The official archive itself was not downloaded; a separate 112-image Kaggle-derived mirror is present under dataset/external/idrbt_cheques. Useful only for cheque-specific ink research, not seven-class classification."
+    },
+    "idrbt_kaggle_apache_mirror": {
+      "source": "Kaggle - IDRBT Cheque Image Dataset (Yashpalsinh Thakor mirror)",
+      "url": "https://www.kaggle.com/datasets/yashpalthakor/idrbt-cheque-image-dataset",
+      "license": "Apache 2.0 declared by the mirror; underlying IDRBT terms remain unclear",
+      "downloaded": false,
+      "reported_size_bytes": 865111102,
+      "note": "Kaggle metadata reports an approximately 865 MB archive, which differs from the 50-80 MB estimate. The mirror license alone does not clarify rights in the source cheque scans."
+    },
+    "casia_v2_kaggle_candidate": {
+      "source": "Kaggle - casia dataset (Phat Sovathana mirror)",
+      "url": "https://www.kaggle.com/datasets/sophatvathana/casia-dataset",
+      "license": "Unknown",
+      "downloaded": false,
+      "reported_size_bytes": 3584571050,
+      "note": "Kaggle metadata reports approximately 3.58 GB, not the stated 277 MB compressed size. The listing does not establish data rights; it is an image-tampering corpus, not banking document classification."
+    },
+    "casia_v2_ground_truth_masks": {
+      "source": "namtpham/casia2groundtruth (URL supplied by user)",
+      "url": "https://github.com/namtpham/casia2groundtruth",
+      "download_url": "https://raw.githubusercontent.com/namtpham/casia2groundtruth/master/CASIA2.0_Groundtruth.zip",
+      "license": "Unknown",
+      "downloaded": false,
+      "reported_archive_size_bytes": 5087883,
+      "note": "The repository contains ground-truth masks only and has no LICENSE file. User reports authorization for intended use. The matching source images may be inside the local archive, but that archive fails ZIP validation, so the masks cannot currently be paired for training/evaluation."
+    },
+    "alpha_brain_synthetic_cheques": {
+      "source": "Hugging Face - alpha-brain/ocr-synthetic-cheque-datatset",
+      "url": "https://huggingface.co/datasets/alpha-brain/ocr-synthetic-cheque-datatset",
+      "license": "Unspecified",
+      "downloaded": false,
+      "images": 10000,
+      "note": "Explicitly synthetic OCR cheque images (9,000 train / 1,000 test) with generated names and address-like fields; no license declared. Not suitable for real-document evaluation."
+    },
+    "kyc_archive_inventory": {
+      "source": "KYC archive referenced by user",
+      "license": "Not applicable; no matching archive found",
+      "downloaded": false,
+      "note": "User asked to test the available files. No KYC-named ZIP is present under the current dataset tree. The only ZIP found is dataset/external/casia_v2.zip, which fails ZIP validation and is not identified as KYC."
+    },
+    "kaggle_kyc_photo_candidate": {
+      "source": "Kaggle - Axon Labs Face Verification: Selfie with ID Dataset",
+      "url": "https://www.kaggle.com/datasets/axondata/selfie-and-official-id-photo-dataset-18k-images",
+      "license": "CC BY-NC 4.0",
+      "downloaded": false,
+      "note": "Catalog description is real selfie/official-ID photo pairs for face verification, not document-type or forgery labels. Contains sensitive face/identity material and is non-commercial; not downloaded or used."
+    },
+    "huggingface_aadhaar_data_v1": {
+      "source": "Hugging Face - shubham-kashyap-incred/aadhaar_data_v1",
+      "url": "https://huggingface.co/datasets/shubham-kashyap-incred/aadhaar_data_v1",
+      "license": "Unspecified",
+      "downloaded": false,
+      "note": "Repository file listing contains only .gitattributes; no data or usable dataset card."
+    },
+    "huggingface_pan_card_qa": {
+      "source": "Hugging Face - transitionGap/pancards-india-prefered-dataset-prep-small",
+      "url": "https://huggingface.co/datasets/transitionGap/pancards-india-prefered-dataset-prep-small",
+      "license": "MIT",
+      "downloaded": false,
+      "note": "186 text question/answer rows, not PAN card images or a document classification dataset."
+    },
+    "huggingface_pan_card_synthetic": {
+      "source": "Hugging Face - whoismatz/pan-card-ocr-synthetic",
+      "url": "https://huggingface.co/datasets/whoismatz/pan-card-ocr-synthetic",
+      "license": "Apache 2.0",
+      "downloaded": false,
+      "images": 1000,
+      "note": "Explicitly synthetic PAN-card OCR images with one train split and no validation/test split; excluded from real-document training."
+    },
+    "huggingface_aadhaar_synthetic": {
+      "source": "Hugging Face - vk9199/aixbitss-aadhaar-synthetic",
+      "url": "https://huggingface.co/datasets/vk9199/aixbitss-aadhaar-synthetic",
+      "license": "CC BY-ND 4.0",
+      "downloaded": false,
+      "note": "Explicitly synthetic, fewer than 1,000 images, and does not provide the required seven-class real-document training/evaluation data."
+    },
+    "huggingface_invoice_receipt_cheque_statement": {
+      "source": "Hugging Face - rikeshVertex/invoice-receipt-cheque-bankstatement-dataset",
+      "url": "https://huggingface.co/datasets/rikeshVertex/invoice-receipt-cheque-bankstatement-dataset",
+      "license": "Unspecified",
+      "downloaded": false,
+      "images": 4262,
+      "note": "Four labels (invoice, receipt, cheque, bank statement) but only a train split; no license or source provenance in the card. Not downloaded or used."
+    },
+    "huggingface_bank_statement_images": {
+      "source": "Hugging Face - tusharshah2006/bank_statements_transactions",
+      "url": "https://huggingface.co/datasets/tusharshah2006/bank_statements_transactions",
+      "license": "Unspecified",
+      "downloaded": false,
+      "note": "Image files appear in train/validation/test, but the dataset has no declared license and its metadata schema includes account-holder, address, and account-number fields. Not downloaded because rights and privacy safeguards are unverified."
+    },
+    "huggingface_payslips_text": {
+      "source": "Hugging Face - buthaya/payslips",
+      "url": "https://huggingface.co/datasets/buthaya/payslips",
+      "license": "MIT",
+      "downloaded": false,
+      "pages": 611,
+      "note": "Text/layout annotations for insurance verification; not document images and not suitable for ViT image classification."
+    },
+    "huggingface_kyc_document_extraction": {
+      "source": "Hugging Face - Jwalit/kyc-document-extraction-vlm",
+      "url": "https://huggingface.co/datasets/Jwalit/kyc-document-extraction-vlm",
+      "license": "Unspecified",
+      "downloaded": false,
+      "images": 3000,
+      "note": "The repository's generation script explicitly creates synthetic Aadhaar, PAN, passport, visa, and voter-ID images; no license is declared. Not suitable as real-document training or validation data."
+    },
+    "kled_consent_based_payslips": {
+      "source": "Hugging Face catalog - useKled/payslips",
+      "url": "https://huggingface.co/datasets/useKled/payslips",
+      "license": "Commercial license; sample access by request",
+      "downloaded": false,
+      "note": "Catalog describes consented real payroll PDFs licensed for commercial training, but files are delivered by the vendor under request/license and are not downloadable from the repository. Payslips only; does not cover the seven target classes."
     }
   },
-  "external_root": "D:\\FORGERY\\dataset\\external"
+  "real_dataset_search": {
+    "checked_on": "2026-12-09",
+    "required_classes": [
+      "PAN card",
+      "Aadhaar card",
+      "Cheque",
+      "Bank statement",
+      "Salary slip",
+      "Loan application",
+      "KYC form"
+    ],
+    "result": "No verified, openly licensed real-image dataset covering all seven classes and suitable for the intended use was identified.",
+    "training_policy": "Do not train or promote a real-document model without verified labels, permitted dataset terms, and source-disjoint test data."
+  },
+  "external_root": "dataset/external",
+  "classification_status": "synthetic_prototype_trained; real_world_validation_pending_real_labeled_data",
+  "classifier_training": "trained_on_7000_synthetic_images; real_world_validation_pending",
+  "forgery_training": "synthetic_prototype_trained; real_world_validation_pending_real_labeled_data",
+  "required_classification_classes": [
+    "PAN card",
+    "Aadhaar card",
+    "Cheque",
+    "Bank statement",
+    "Salary slip",
+    "Loan application",
+    "KYC form"
+  ]
 }

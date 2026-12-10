@@ -2,16 +2,33 @@ import React, { useEffect, useState } from 'react';
 import { Award, Cpu, Layers, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 
-export default function EvaluationBenchmarks() {
+export default function EvaluationBenchmarks({ prototypeMode = false }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (prototypeMode) {
+      setLoading(false);
+      return;
+    }
+
     api
       .getEvaluationSummary()
       .then(setData)
       .finally(() => setLoading(false));
-  }, []);
+  }, [prototypeMode]);
+
+  if (prototypeMode) {
+    return (
+      <div className="rounded-2xl border border-sky-200 bg-sky-50 p-6">
+        <h3 className="text-[15px] font-semibold text-sky-950">No validated real-document benchmarks</h3>
+        <p className="mt-1 text-[12.5px] text-sky-900">
+          Existing evaluation results are from prototype data and are withheld. Real performance can only be reported
+          after evaluation on authorized, labeled documents kept separate by source from training data.
+        </p>
+      </div>
+    );
+  }
 
   if (loading) {
     return <div className="bg-white border border-[#E4E7E1] rounded-2xl p-8 text-center text-[13px] text-[#66736D]">Loading evaluated model benchmarks...</div>;

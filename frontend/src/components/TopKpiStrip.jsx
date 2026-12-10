@@ -1,14 +1,48 @@
 import React from 'react';
 import { CheckCircle2, Clock, FileCheck2, ShieldAlert } from 'lucide-react';
 
-export default function TopKpiStrip({ metrics }) {
+export default function TopKpiStrip({
+  metrics,
+  prototypeMode = false,
+  classificationPreviewAvailable = false,
+  forgeryPreviewAvailable = false,
+}) {
   const total = metrics?.total_documents ?? 0;
   const cleared = metrics?.cleared_count ?? 0;
   const review = metrics?.manual_review_count ?? 0;
   const flagged = metrics?.flagged_forgery_count ?? 0;
   const avgSec = metrics?.avg_processing_time_ms ? (metrics.avg_processing_time_ms / 1000).toFixed(2) : '0.00';
 
-  const cards = [
+  const cards = prototypeMode ? [
+    {
+      label: 'Documents Processed',
+      value: total,
+      sub: `Avg latency ${avgSec}s / doc`,
+      icon: FileCheck2,
+      tone: 'text-[#144535] bg-[#EEF5F1]',
+    },
+    {
+      label: 'Pending Human Review',
+      value: metrics?.pending_review_count ?? review,
+      sub: 'Every document needs reviewer verification',
+      icon: Clock,
+      tone: 'text-amber-700 bg-amber-50',
+    },
+    {
+      label: 'Classification Preview',
+      value: classificationPreviewAvailable ? 'Enabled' : 'Unavailable',
+      sub: classificationPreviewAvailable ? 'Experimental suggestion · manual review' : 'No classifier checkpoint',
+      icon: CheckCircle2,
+      tone: classificationPreviewAvailable ? 'text-amber-700 bg-amber-50' : 'text-slate-700 bg-slate-100',
+    },
+    {
+      label: 'Forgery Preview',
+      value: forgeryPreviewAvailable ? 'Enabled' : 'Unavailable',
+      sub: forgeryPreviewAvailable ? 'Experimental score · manual review' : 'No forgery checkpoint',
+      icon: ShieldAlert,
+      tone: forgeryPreviewAvailable ? 'text-amber-700 bg-amber-50' : 'text-slate-700 bg-slate-100',
+    },
+  ] : [
     {
       label: 'Documents Processed',
       value: total,
@@ -47,7 +81,9 @@ export default function TopKpiStrip({ metrics }) {
             Documents, <span className="italic text-[#144535]">in focus.</span>
           </h1>
           <p className="text-[13.5px] text-[#5B6761] mt-1">
-            End-to-end ViT classification, EasyOCR/NLP field validation, and 4-branch hybrid forgery localization.
+            {prototypeMode
+              ? 'OCR plus experimental classification and forgery previews; automated decisions remain disabled until real-document validation.'
+              : 'End-to-end ViT classification, EasyOCR/NLP field validation, and 4-branch hybrid forgery localization.'}
           </p>
         </div>
         <div className="flex items-center gap-2 text-[12px] text-[#52605A] bg-white border border-[#E4E7E1] px-3 py-1.5 rounded-full">

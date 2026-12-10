@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download, Lock } from 'lucide-react';
 import { api } from '../api/client';
 
-export default function AuditLogView() {
+export default function AuditLogView({ prototypeMode = false }) {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -38,7 +38,9 @@ export default function AuditLogView() {
             </span>
           </div>
           <p className="text-[12.5px] text-[#616E68] mt-0.5">
-            Records every automated routing verdict and human reviewer decision with timestamp, remarks, and model version.
+            {prototypeMode
+              ? 'Historical automated outputs are preserved for audit but are not validated findings. Human reviewer decisions remain authoritative.'
+              : 'Records every automated routing verdict and human reviewer decision with timestamp, remarks, and model version.'}
           </p>
         </div>
         <button
@@ -73,7 +75,11 @@ export default function AuditLogView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F1F3EF]">
-              {logs.map((log) => (
+              {logs.map((log) => {
+                const automatedPrototypeOutput = prototypeMode
+                  && log.reviewer.startsWith('AI Pipeline')
+                  && !['APPROVED', 'REJECTED'].includes(log.decision);
+                return (
                 <tr key={log.id} className="hover:bg-[#FAFBF9]">
                   <td className="py-2.5 pr-3 font-mono text-[#6D7A74]">#{log.id}</td>
                   <td className="py-2.5 pr-3 font-mono text-[11.5px] text-[#425049]">
@@ -84,14 +90,16 @@ export default function AuditLogView() {
                   <td className="py-2.5 pr-3">
                     <span
                       className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                        log.decision === 'APPROVED' || log.decision === 'CLEARED'
+                        automatedPrototypeOutput
+                          ? 'bg-amber-50 text-amber-800'
+                          : log.decision === 'APPROVED' || log.decision === 'CLEARED'
                           ? 'bg-emerald-50 text-emerald-800'
                           : log.decision === 'REJECTED' || log.decision === 'FLAGGED_FORGERY'
                           ? 'bg-rose-50 text-rose-800'
                           : 'bg-amber-50 text-amber-800'
                       }`}
                     >
-                      {log.decision}
+                      {automatedPrototypeOutput ? 'UNVALIDATED MODEL OUTPUT' : log.decision}
                     </span>
                   </td>
                   <td className="py-2.5 pr-3 font-mono text-[11px] text-[#5B6761]">
@@ -100,7 +108,8 @@ export default function AuditLogView() {
                   <td className="py-2.5 pr-3 font-mono text-[11px] text-[#144535]">{log.model_version}</td>
                   <td className="py-2.5 text-[#425049] max-w-md">{log.remarks}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

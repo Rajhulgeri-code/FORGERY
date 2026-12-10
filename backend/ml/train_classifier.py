@@ -1,6 +1,7 @@
 """Train & Evaluate ViT-B/16 Document Classifier and ResNet-50 Baseline (Section III-B & V-C)."""
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import time
@@ -11,13 +12,17 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import accuracy_score, classification_report, precision_recall_fscore_support
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
 from backend.app.config import settings
 from backend.ml.classifier import build_resnet50_baseline, build_vit_b16
+from backend.ml.data_provenance import require_real_labeled_provenance
 from backend.ml.preprocessing import IMAGENET_MEAN, IMAGENET_STD
+
+MINIMUM_TEST_ACCURACY = 90.0
+MINIMUM_MACRO_F1 = 90.0
 
 
 class DocClassificationDataset(Dataset):
@@ -45,6 +50,8 @@ class DocClassificationDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         rel, label = self.rows[idx]
         bgr = cv2.imread(str(self.root / rel))
+        if bgr is None:
+            raise RuntimeError(f"Unable to decode classification image: {self.root / rel}")
         rgb = cv2.cvtColor(cv2.resize(bgr, (224, 224)), cv2.COLOR_BGR2RGB)
         tensor = self.aug_tf(rgb) if self.augment else self.eval_tf(rgb)
         return tensor, label
@@ -52,10 +59,53 @@ class DocClassificationDataset(Dataset):
 
 def _load_splits(root: Path) -> Dict[str, List[Tuple[str, int]]]:
     splits: Dict[str, List[Tuple[str, int]]] = {"train": [], "val": [], "test": []}
-    with open(root / "classification_manifest.csv", "r", encoding="utf-8") as f:
+    manifest_path = root / "classification_manifest.csv"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {manifest_path}. Add real, labeled images under "
+            "classification/{train,val,test}/<document class>/ and build the manifest."
+        )
+
+    seen_paths = set()
+    expected_classes = set(range(len(settings.DOCUMENT_CLASSES)))
+    root_resolved = root.resolve()
+    with manifest_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            splits[row["split"]].append((row["rel_path"], int(row["class_idx"])))
+            split = row["split"]
+            if split not in splits:
+                raise ValueError(f"Unexpected classification split {split!r} in {manifest_path}.")
+            try:
+                class_idx = int(row["class_idx"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid class_idx in {manifest_path}: {row.get('class_idx')!r}.") from exc
+            if class_idx not in expected_classes:
+                raise ValueError(f"class_idx {class_idx} is outside the configured document classes.")
+            if row["class_name"] != settings.DOCUMENT_CLASSES[class_idx]:
+                raise ValueError(
+                    f"class_name {row['class_name']!r} does not match class_idx {class_idx} "
+                    f"({settings.DOCUMENT_CLASSES[class_idx]!r})."
+                )
+
+            image_path = (root / row["rel_path"]).resolve()
+            try:
+                image_path.relative_to(root_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Classification image path escapes the dataset root: {row['rel_path']!r}.") from exc
+            if not image_path.is_file():
+                raise FileNotFoundError(f"Classification image is missing: {image_path}")
+            normalized_path = str(image_path).casefold()
+            if normalized_path in seen_paths:
+                raise ValueError(f"Classification image appears more than once in the manifest: {row['rel_path']!r}.")
+            seen_paths.add(normalized_path)
+            splits[split].append((row["rel_path"], class_idx))
+
+    for split_name, rows in splits.items():
+        present = {class_idx for _path, class_idx in rows}
+        missing_classes = expected_classes - present
+        if missing_classes:
+            names = ", ".join(settings.DOCUMENT_CLASSES[idx] for idx in sorted(missing_classes))
+            raise ValueError(f"The {split_name} split is missing real labeled examples for: {names}.")
     return splits
 
 
@@ -67,6 +117,7 @@ def _train_model(
     epochs: int,
     lr: float,
     save_path: Path,
+    training_data_provenance: str,
 ) -> Dict:
     model.to(device)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
@@ -113,6 +164,7 @@ def _train_model(
                     "classes": settings.DOCUMENT_CLASSES,
                     "val_accuracy": best_val_acc,
                     "model_name": name,
+                    "training_data_provenance": training_data_provenance,
                 },
                 save_path,
             )
@@ -151,13 +203,24 @@ def _train_model(
         "per_class": per_class,
         "train_seconds": round(time.perf_counter() - t_start, 1),
         "test_samples": len(test_targets),
+        "training_data_provenance": training_data_provenance,
     }
 
 
-def run_classification_training(epochs_vit: int = 5, epochs_resnet: int = 5, batch_size: int = 32) -> Dict:
+def run_classification_training(
+    epochs_vit: int = 5,
+    epochs_resnet: int = 5,
+    batch_size: int = 32,
+    training_data_provenance: str = "unspecified",
+) -> Dict:
+    require_real_labeled_provenance(
+        settings.DATASET_DIR,
+        "classification_data_provenance.json",
+        training_data_provenance,
+    )
+    splits = _load_splits(settings.DATASET_DIR)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Training classifiers on device: {device}")
-    splits = _load_splits(settings.DATASET_DIR)
 
     ds_train = DocClassificationDataset(settings.DATASET_DIR, splits["train"], augment=True)
     ds_val = DocClassificationDataset(settings.DATASET_DIR, splits["val"], augment=False)
@@ -170,6 +233,7 @@ def run_classification_training(epochs_vit: int = 5, epochs_resnet: int = 5, bat
     }
 
     vit = build_vit_b16(num_classes=len(settings.DOCUMENT_CLASSES), pretrained=True)
+    vit_candidate_path = settings.MODELS_DIR / "vit_classifier.candidate.pt"
     vit_res = _train_model(
         vit,
         "ViT-B/16",
@@ -177,9 +241,11 @@ def run_classification_training(epochs_vit: int = 5, epochs_resnet: int = 5, bat
         device,
         epochs=epochs_vit,
         lr=1.5e-4,
-        save_path=settings.MODELS_DIR / "vit_classifier.pt",
+        save_path=vit_candidate_path,
+        training_data_provenance=training_data_provenance,
     )
 
+    resnet_candidate_path = settings.MODELS_DIR / "resnet50_baseline.candidate.pt"
     resnet = build_resnet50_baseline(num_classes=len(settings.DOCUMENT_CLASSES), pretrained=True)
     resnet_res = _train_model(
         resnet,
@@ -188,19 +254,80 @@ def run_classification_training(epochs_vit: int = 5, epochs_resnet: int = 5, bat
         device,
         epochs=epochs_resnet,
         lr=3e-4,
-        save_path=settings.MODELS_DIR / "resnet50_baseline.pt",
+        save_path=resnet_candidate_path,
+        training_data_provenance=training_data_provenance,
     )
+
+    vit_promoted = (
+        vit_res["overall_accuracy"] > MINIMUM_TEST_ACCURACY
+        and vit_res["macro_f1"] > MINIMUM_MACRO_F1
+    )
+    if vit_promoted:
+        vit_candidate_path.replace(settings.MODELS_DIR / "vit_classifier.pt")
+    elif vit_candidate_path.exists():
+        vit_candidate_path.unlink()
+
+    resnet_promoted = (
+        resnet_res["overall_accuracy"] > MINIMUM_TEST_ACCURACY
+        and resnet_res["macro_f1"] > MINIMUM_MACRO_F1
+    )
+    if resnet_promoted:
+        resnet_candidate_path.replace(settings.MODELS_DIR / "resnet50_baseline.pt")
+    elif resnet_candidate_path.exists():
+        resnet_candidate_path.unlink()
 
     output = {
         "vit": vit_res,
         "resnet50": resnet_res,
         "split_sizes": {k: len(v) for k, v in splits.items()},
+        "training_data_provenance": training_data_provenance,
+        "promotion_gate": {
+            "minimum_test_accuracy_percent": MINIMUM_TEST_ACCURACY,
+            "minimum_macro_f1_percent": MINIMUM_MACRO_F1,
+            "vit_promoted": vit_promoted,
+            "resnet50_promoted": resnet_promoted,
+        },
     }
     out_file = settings.EVAL_DIR / "classification_results.json"
     out_file.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    if vit_promoted:
+        metadata_file = settings.MODELS_DIR / "vit_classifier.metadata.json"
+        metadata_file.write_text(
+            json.dumps(
+                {
+                    "model": vit_res["model"],
+                    "classes": settings.DOCUMENT_CLASSES,
+                    "training_data_provenance": training_data_provenance,
+                    "validation_scope": "real-labels-source-disjoint-holdout",
+                    "test_metrics": {
+                        "accuracy": vit_res["overall_accuracy"],
+                        "macro_f1": vit_res["macro_f1"],
+                        "test_samples": vit_res["test_samples"],
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    else:
+        print(
+            "ViT candidate not promoted: test accuracy and macro F1 must both exceed "
+            f"{MINIMUM_TEST_ACCURACY:.0f}%. The previous checkpoint is unchanged."
+        )
     print("Saved classification evaluation to", out_file)
     return output
 
 
 if __name__ == "__main__":
-    run_classification_training()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--training-data-provenance", required=True)
+    parser.add_argument("--epochs-vit", type=int, default=5)
+    parser.add_argument("--epochs-resnet", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=32)
+    args = parser.parse_args()
+    run_classification_training(
+        epochs_vit=args.epochs_vit,
+        epochs_resnet=args.epochs_resnet,
+        batch_size=args.batch_size,
+        training_data_provenance=args.training_data_provenance,
+    )

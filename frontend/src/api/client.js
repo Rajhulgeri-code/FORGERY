@@ -19,6 +19,11 @@ export function setAuthSession(token, user) {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
+export function clearAuthSession() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
 async function apiFetch(path, options = {}) {
   const token = getStoredToken();
   const headers = { ...(options.headers || {}) };
@@ -34,7 +39,9 @@ async function apiFetch(path, options = {}) {
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    const error = new Error(msg);
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }
@@ -46,7 +53,14 @@ export async function loginReviewer(username, password) {
     body: JSON.stringify({ username, password }),
   });
   if (!res.ok) {
-    throw new Error('Authentication failed');
+    let message = 'Authentication failed.';
+    try {
+      const data = await res.json();
+      message = data.detail || message;
+    } catch {
+      // Keep the generic message when the server does not return JSON.
+    }
+    throw new Error(message);
   }
   const data = await res.json();
   const user = { username, name: data.reviewer_name, role: data.role };
@@ -54,16 +68,19 @@ export async function loginReviewer(username, password) {
   return user;
 }
 
-export async function ensureDemoAuth() {
-  if (getStoredToken()) {
-    try {
-      const me = await apiFetch('/api/v1/auth/me');
-      return me;
-    } catch {
-      // token expired; re-login below
+export async function restoreAuthSession() {
+  if (!getStoredToken()) return null;
+  try {
+    const me = await apiFetch('/api/v1/auth/me');
+    setAuthSession(getStoredToken(), me);
+    return me;
+  } catch (error) {
+    if (error.status === 401) {
+      clearAuthSession();
+      return null;
     }
+    throw error;
   }
-  return loginReviewer('senior.reviewer@veridoc.bank', 'reviewer123');
 }
 
 export function artifactUrl(docId, kind) {
@@ -72,6 +89,7 @@ export function artifactUrl(docId, kind) {
 }
 
 export const api = {
+  getHealth: () => apiFetch('/api/v1/health'),
   getMetrics: () => apiFetch('/api/v1/review/metrics'),
   listDocuments: (params = {}) => {
     const q = new URLSearchParams();
@@ -87,9 +105,6 @@ export const api = {
     form.append('file', file);
     return apiFetch('/api/v1/documents/upload?wait=true', { method: 'POST', body: form });
   },
-  listSamples: () => apiFetch('/api/v1/documents/samples/list'),
-  analyzeSample: (sampleName) =>
-    apiFetch(`/api/v1/documents/samples/${encodeURIComponent(sampleName)}`, { method: 'POST' }),
   getReviewQueue: (includeResolved = false) =>
     apiFetch(`/api/v1/review/queue?include_resolved=${includeResolved}`),
   submitDecision: (docId, decision, remarks) =>

@@ -58,25 +58,24 @@ class DocumentClassifierService:
         self.checkpoint_path = checkpoint_path or (settings.MODELS_DIR / "vit_classifier.pt")
         self.model: nn.Module | None = None
         self.is_trained = False
+        self.training_data_provenance = "unreported"
         self._load_model()
 
     def _load_model(self) -> None:
-        if self.checkpoint_path.exists():
-            ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
-            self.classes = ckpt.get("classes", self.classes)
-            model = build_vit_b16(num_classes=len(self.classes), pretrained=False)
-            model.load_state_dict(ckpt["model_state_dict"])
-            model.to(self.device)
-            model.eval()
-            self.model = model
-            self.is_trained = True
-        else:
-            # Fallback un-finetuned ImageNet backbone only if checkpoint hasn't been trained yet
-            model = build_vit_b16(num_classes=len(self.classes), pretrained=False)
-            model.to(self.device)
-            model.eval()
-            self.model = model
+        if not self.checkpoint_path.is_file():
+            self.model = None
             self.is_trained = False
+            return
+
+        ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+        self.classes = ckpt.get("classes", self.classes)
+        self.training_data_provenance = ckpt.get("training_data_provenance", "unreported")
+        model = build_vit_b16(num_classes=len(self.classes), pretrained=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.to(self.device)
+        model.eval()
+        self.model = model
+        self.is_trained = True
 
     def reload(self) -> None:
         self._load_model()
@@ -84,8 +83,7 @@ class DocumentClassifierService:
     @torch.inference_mode()
     def predict(self, vit_input_rgb_224: np.ndarray) -> ClassificationResult:
         if self.model is None:
-            self._load_model()
-        assert self.model is not None
+            raise RuntimeError("The ViT classifier has no trained checkpoint.")
 
         chw = normalize_for_vit(vit_input_rgb_224)
         tensor = torch.from_numpy(chw).unsqueeze(0).to(self.device)

@@ -6,6 +6,7 @@ import {
   Inbox,
   ShieldCheck,
   UserCheck,
+  LogOut,
 } from 'lucide-react';
 
 const NAV_ITEMS = [
@@ -15,7 +16,14 @@ const NAV_ITEMS = [
   { id: 'benchmarks', label: 'Benchmarks', icon: BarChart3 },
 ];
 
-export default function Sidebar({ activeTab, onSelectTab, pendingCount, user, onSwitchUser }) {
+const ROLE_TABS = {
+  BANK_INTEGRATION: ['intake'],
+  SENIOR_REVIEWER: ['intake', 'queue'],
+  COMPLIANCE_OFFICER: ['intake', 'queue', 'audit', 'benchmarks'],
+};
+
+export default function Sidebar({ activeTab, onSelectTab, pendingCount, user, onLogout }) {
+  const visibleItems = NAV_ITEMS.filter((item) => ROLE_TABS[user?.role]?.includes(item.id));
   return (
     <aside className="w-64 shrink-0 bg-white border-r border-[#E4E7E1] flex flex-col justify-between min-h-screen sticky top-0">
       <div>
@@ -32,7 +40,7 @@ export default function Sidebar({ activeTab, onSelectTab, pendingCount, user, on
 
         {/* Navigation */}
         <nav className="px-3 py-4 space-y-1">
-          {NAV_ITEMS.map((item) => {
+          {visibleItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -85,7 +93,7 @@ export default function Sidebar({ activeTab, onSelectTab, pendingCount, user, on
         </div>
       </div>
 
-      {/* Reviewer Session Footer */}
+      {/* Signed-in User Footer */}
       <div className="p-3.5 border-t border-[#EEF0EC] bg-[#FAFBF9]">
         <div className="flex items-start gap-2.5">
           <div className="w-8 h-8 rounded-full bg-[#D6E7DF] text-[#144535] flex items-center justify-center shrink-0 mt-0.5">
@@ -99,10 +107,10 @@ export default function Sidebar({ activeTab, onSelectTab, pendingCount, user, on
               {user?.role || 'SENIOR_REVIEWER'}
             </div>
             <button
-              onClick={onSwitchUser}
-              className="mt-1.5 text-[11px] font-medium text-[#144535] hover:underline"
+              onClick={onLogout}
+              className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-[#144535] hover:underline"
             >
-              Switch reviewer role
+              <LogOut className="h-3 w-3" /> Sign out
             </button>
           </div>
         </div>

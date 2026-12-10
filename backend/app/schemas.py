@@ -8,8 +8,8 @@ from pydantic import BaseModel, Field
 
 
 class TokenRequest(BaseModel):
-    username: str = "senior.reviewer@veridoc.bank"
-    password: str = "reviewer123"
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
 
 
 class TokenResponse(BaseModel):

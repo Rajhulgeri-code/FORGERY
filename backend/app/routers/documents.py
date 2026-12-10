@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import json
 import uuid
-from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from backend.app.auth import get_current_actor
-from backend.app.config import BASE_DIR, settings
+from backend.app.auth import require_roles
+from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.models import DocumentRecord
 from backend.app.schemas import (
@@ -46,7 +45,7 @@ def _to_summary(doc: DocumentRecord) -> DocumentSummaryOut:
     )
 
 
-def _to_detail(doc: DocumentRecord) -> DocumentDetailOut:
+def _to_detail(doc: DocumentRecord, include_audit: bool = False) -> DocumentDetailOut:
     def _loads(val: Optional[str], default):
         if not val:
             return default
@@ -116,9 +115,17 @@ def _to_detail(doc: DocumentRecord) -> DocumentDetailOut:
                 new_status=a.new_status,
             )
             for a in doc.audit_logs
-        ],
+        ] if include_audit else [],
         artifacts=artifacts,
     )
+
+
+def _ensure_document_access(doc: Optional[DocumentRecord], actor: dict) -> DocumentRecord:
+    if doc is None or (
+        actor["role"] == "BANK_INTEGRATION" and doc.submitted_by != actor["name"]
+    ):
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return doc
 
 
 @router.post("/upload", response_model=DocumentDetailOut, status_code=status.HTTP_201_CREATED)
@@ -126,7 +133,7 @@ async def upload_document(
     file: UploadFile = File(...),
     wait: bool = Query(default=True, description="Wait for worker inference completion or return immediately."),
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("BANK_INTEGRATION", "SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -154,48 +161,7 @@ async def upload_document(
     db.expire_all()
     refreshed = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
     assert refreshed is not None
-    return _to_detail(refreshed)
-
-
-@router.get("/samples/list")
-def list_demo_samples(actor: dict = Depends(get_current_actor)):
-    samples_dir = BASE_DIR / "samples"
-    if not samples_dir.exists():
-        return {"samples": []}
-    files = sorted(p.name for p in samples_dir.iterdir() if p.is_file())
-    return {"samples": files}
-
-
-@router.post("/samples/{sample_name}", response_model=DocumentDetailOut)
-def analyze_demo_sample(
-    sample_name: str,
-    db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
-):
-    samples_dir = BASE_DIR / "samples"
-    target = (samples_dir / sample_name).resolve()
-    if not target.exists() or target.parent != samples_dir.resolve():
-        raise HTTPException(status_code=404, detail="Sample document not found.")
-
-    raw_bytes = target.read_bytes()
-    doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-    doc = DocumentRecord(
-        id=doc_id,
-        filename=target.name,
-        status="QUEUED",
-        review_status="PENDING",
-        model_version=settings.MODEL_VERSION,
-        submitted_by=actor["name"],
-    )
-    db.add(doc)
-    db.commit()
-
-    future = submit_inference_job(doc_id=doc_id, file_bytes=raw_bytes, filename=target.name, actor_name=actor["name"])
-    future.result(timeout=300)
-    db.expire_all()
-    refreshed = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
-    assert refreshed is not None
-    return _to_detail(refreshed)
+    return _to_detail(refreshed, include_audit=actor["role"] == "COMPLIANCE_OFFICER")
 
 
 @router.get("", response_model=List[DocumentSummaryOut])
@@ -205,9 +171,11 @@ def list_documents(
     predicted_class: Optional[str] = None,
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("BANK_INTEGRATION", "SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     q = db.query(DocumentRecord)
+    if actor["role"] == "BANK_INTEGRATION":
+        q = q.filter(DocumentRecord.submitted_by == actor["name"])
     if routing_decision:
         q = q.filter(DocumentRecord.routing_decision == routing_decision)
     if review_status:
@@ -222,22 +190,25 @@ def list_documents(
 def get_document(
     doc_id: str,
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("BANK_INTEGRATION", "SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
-    doc = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    return _to_detail(doc)
+    doc = _ensure_document_access(
+        db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first(),
+        actor,
+    )
+    return _to_detail(doc, include_audit=actor["role"] == "COMPLIANCE_OFFICER")
 
 
 @router.get("/{doc_id}/artifacts/{kind}")
 def get_artifact_image(
     doc_id: str,
     kind: str,
-    actor: dict = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+    actor: dict = Depends(require_roles("BANK_INTEGRATION", "SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     if kind not in ALLOWED_ARTIFACTS:
         raise HTTPException(status_code=400, detail="Unsupported artifact kind.")
+    doc = _ensure_document_access(db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first(), actor)
     path = settings.UPLOADS_DIR / doc_id / f"{kind}.png"
     if not path.exists():
         raise HTTPException(status_code=404, detail="Artifact not found.")

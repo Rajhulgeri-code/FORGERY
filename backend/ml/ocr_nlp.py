@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import re
+import logging
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,6 +17,9 @@ import cv2
 import numpy as np
 
 from backend.app.config import settings
+
+logger = logging.getLogger(__name__)
+OCR_LANGUAGES = ["en", "hi"]
 
 
 # Verhoeff tables for 12-digit Aadhaar checksum validation
@@ -107,6 +112,65 @@ class OCRExtractionResult:
     validation_penalty_v: float = 0.0
     all_validations_passed: bool = True
     text_boxes: List[Dict[str, Any]] = field(default_factory=list)
+    document_type_hint: Optional[str] = None
+
+
+def infer_document_type_from_ocr_text(raw_text: str) -> Optional[str]:
+    """Return a type only when OCR contains a distinctive document-specific cue."""
+    text = re.sub(r"\s+", " ", raw_text.casefold())
+    cues = {
+        "Aadhaar card": [
+            r"\baadhaar\b",
+            r"\baadhar\b",
+            r"\buidai\b",
+            r"\bunique identification authority\b",
+            r"आधार",
+            r"विशिष्ट पहचान प्राधिकरण",
+        ],
+        "PAN card": [
+            r"\bpermanent account number\b",
+            r"\bincome tax department\b",
+            r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
+        ],
+        "Cheque": [
+            r"\bcheque\b",
+            r"\bpay to the order of\b",
+            r"\bmicr\b",
+            r"\bcts\b",
+        ],
+        "Bank statement": [
+            r"\bbank statement\b",
+            r"\baccount statement\b",
+            r"\bstatement of account\b",
+            r"\bopening balance\b.*\bclosing balance\b",
+        ],
+        "Salary slip": [
+            r"\bsalary slip\b",
+            r"\bpayslip\b",
+            r"\bpay slip\b",
+            r"\bgross pay\b.*\bnet pay\b",
+        ],
+        "Loan application": [
+            r"\bloan application\b",
+            r"\bapplication for loan\b",
+            r"\bloan amount\b",
+        ],
+        "KYC form": [
+            r"\bknow your customer\b",
+            r"\bkyc form\b",
+            r"\bcustomer due diligence\b",
+        ],
+    }
+    scores = {
+        document_type: sum(bool(re.search(pattern, text, flags=re.IGNORECASE)) for pattern in patterns)
+        for document_type, patterns in cues.items()
+    }
+    ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    if ordered[0][1] == 0:
+        return None
+    if ordered[1][1] and ordered[0][1] == ordered[1][1]:
+        return None
+    return ordered[0][0]
 
 
 class OCRNLPService:
@@ -127,8 +191,9 @@ class OCRNLPService:
                 import torch
 
                 use_gpu = torch.cuda.is_available()
-                self._easyocr_reader = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
+                self._easyocr_reader = easyocr.Reader(OCR_LANGUAGES, gpu=use_gpu, verbose=False)
             except Exception:
+                logger.exception("EasyOCR initialization failed; Tesseract fallback will be used.")
                 self._easyocr_failed = True
                 return None
         return self._easyocr_reader
@@ -145,6 +210,7 @@ class OCRNLPService:
             except OSError:
                 self._spacy_nlp = spacy.blank("en")
         except Exception:
+            logger.exception("spaCy initialization failed; OCR extraction will continue without NLP entities.")
             self._spacy_nlp = None
         return self._spacy_nlp
 
@@ -153,6 +219,10 @@ class OCRNLPService:
 
         if os.path.exists(settings.TESSERACT_CMD):
             pytesseract.pytesseract.tesseract_cmd = settings.TESSERACT_CMD
+        elif shutil.which("tesseract"):
+            pytesseract.pytesseract.tesseract_cmd = shutil.which("tesseract")
+        else:
+            raise FileNotFoundError("Tesseract OCR executable was not found.")
 
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         data = pytesseract.image_to_data(rgb, output_type=pytesseract.Output.DICT)
@@ -181,11 +251,16 @@ class OCRNLPService:
         scale = 1.0
         if max(h, w) > 1400:
             scale = 1400.0 / float(max(h, w))
-            ocr_img = cv2.resize(enhanced_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        elif max(h, w) < 900:
+            scale = min(3.0, 900.0 / float(max(h, w)))
+        if scale != 1.0:
+            interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+            ocr_img = cv2.resize(enhanced_bgr, (int(w * scale), int(h * scale)), interpolation=interpolation)
         else:
             ocr_img = enhanced_bgr
 
         reader = self._get_easyocr()
+        easyocr_result: Optional[Tuple[str, str, float, List[Dict[str, Any]]]] = None
         if reader is not None:
             try:
                 rgb = cv2.cvtColor(ocr_img, cv2.COLOR_BGR2RGB)
@@ -206,18 +281,29 @@ class OCRNLPService:
                             "bbox": [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
                         })
                     avg_conf = float(np.mean(confs)) if confs else 0.0
+                    if lines:
+                        easyocr_result = ("EasyOCR", "\n".join(lines), avg_conf, boxes)
                     # If EasyOCR yields low confidence or sparse text, attempt Tesseract fallback
                     if avg_conf >= 0.45 and len(" ".join(lines)) >= 8:
-                        return "EasyOCR", "\n".join(lines), avg_conf, boxes
+                        if easyocr_result is not None:
+                            return easyocr_result
             except Exception:
-                pass
+                logger.exception("EasyOCR recognition failed; attempting Tesseract fallback.")
 
         # Fallback to Tesseract
         try:
             raw_text, avg_conf, boxes = self._run_tesseract(ocr_img)
-            return "Tesseract (fallback)", raw_text, avg_conf, boxes
-        except Exception:
-            return "EasyOCR (degraded)", "", 0.0, []
+            if raw_text.strip():
+                return "Tesseract (fallback)", raw_text, avg_conf, boxes
+        except Exception as exc:
+            if easyocr_result is not None:
+                logger.warning("Tesseract fallback unavailable; retaining low-confidence EasyOCR output: %s", exc)
+                return easyocr_result
+            logger.warning("Tesseract OCR fallback failed: %s", exc)
+        if easyocr_result is not None:
+            return easyocr_result
+        logger.error("OCR engines produced no readable text.")
+        return "EasyOCR (degraded)", "", 0.0, []
 
     def _extract_nlp_entities(self, raw_text: str) -> Dict[str, List[str]]:
         """Run spaCy/NLTK tokenization and entity hints for names, orgs, and dates."""
@@ -494,7 +580,14 @@ class OCRNLPService:
 
     def extract_and_validate(self, enhanced_bgr: np.ndarray, doc_class: str) -> OCRExtractionResult:
         engine, raw_text, avg_conf, boxes = self.recognize_text(enhanced_bgr)
-        fields, notes, penalty = self._parse_and_validate_fields(doc_class, raw_text, avg_conf)
+        document_type_hint = infer_document_type_from_ocr_text(raw_text)
+        extraction_class = document_type_hint or doc_class
+        fields, notes, penalty = self._parse_and_validate_fields(extraction_class, raw_text, avg_conf)
+        if document_type_hint:
+            notes.insert(
+                0,
+                f"OCR document-type cue: {document_type_hint} (text match only; not a verified classification).",
+            )
         all_passed = all(f.valid for f in fields) and avg_conf >= settings.OCR_CONF_THRESHOLD
         return OCRExtractionResult(
             engine_used=engine,
@@ -505,4 +598,5 @@ class OCRNLPService:
             validation_penalty_v=penalty,
             all_validations_passed=all_passed,
             text_boxes=boxes,
+            document_type_hint=document_type_hint,
         )

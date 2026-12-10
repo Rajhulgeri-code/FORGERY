@@ -5,7 +5,7 @@ import json
 
 from fastapi import APIRouter, Depends
 
-from backend.app.auth import get_current_actor
+from backend.app.auth import require_roles
 from backend.app.config import settings
 
 router = APIRouter(prefix="/api/v1/evaluation", tags=["Evaluation"])
@@ -21,7 +21,7 @@ def _read_json(path):
 
 
 @router.get("/summary")
-def get_evaluation_summary(actor: dict = Depends(get_current_actor)):
+def get_evaluation_summary(actor: dict = Depends(require_roles("COMPLIANCE_OFFICER"))):
     cls_res = _read_json(settings.EVAL_DIR / "classification_results.json")
     forg_res = _read_json(settings.EVAL_DIR / "forgery_results.json")
     sys_res = _read_json(settings.EVAL_DIR / "system_results.json")

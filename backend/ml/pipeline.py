@@ -33,23 +33,33 @@ def decide_routing(
     fused_score: float,
     cls_res: ClassificationResult,
     ocr_res: OCRExtractionResult,
+    prototype_mode: bool = False,
 ) -> RoutingDecision:
     """Apply Section III-E confidence-based routing using (tau_l, tau_h) = (0.28, 0.78)."""
+    if prototype_mode:
+        return RoutingDecision(
+            decision="MANUAL_REVIEW",
+            reason=(
+                "The classification and forgery models are unvalidated on real documents; "
+                "no automated document or forgery verdict is available. Human review is required."
+            ),
+            requires_human_review=True,
+        )
+
     tau_l = settings.TAU_LOW
     tau_h = settings.TAU_HIGH
 
-    if fused_score >= tau_h:
+    if fused_score >= tau_h and not prototype_mode:
         return RoutingDecision(
             decision="FLAGGED_FORGERY",
             reason=f"Fused forgery score s={fused_score:.3f} >= tau_h ({tau_h:.2f}).",
             requires_human_review=True,
         )
-
     high_cls = cls_res.confidence >= settings.CLASSIFICATION_CONF_THRESHOLD
     high_ocr = ocr_res.avg_confidence >= settings.OCR_CONF_THRESHOLD
     fields_ok = ocr_res.all_validations_passed
 
-    if fused_score <= tau_l and high_cls and high_ocr and fields_ok:
+    if not prototype_mode and fused_score <= tau_l and high_cls and high_ocr and fields_ok:
         return RoutingDecision(
             decision="CLEARED",
             reason=(
@@ -61,6 +71,8 @@ def decide_routing(
         )
 
     reasons = []
+    if prototype_mode:
+        reasons.append("prototype models require human verification")
     if fused_score > tau_l:
         reasons.append(f"borderline forgery score s={fused_score:.3f} in ({tau_l:.2f}, {tau_h:.2f})")
     if not high_cls:
@@ -84,79 +96,125 @@ class VerificationPipeline:
         self.classifier = DocumentClassifierService()
         self.ocr_nlp = OCRNLPService()
         self.forgery_detector = HybridForgeryDetectorService()
+        self.prototype_mode = True
+        self._update_prototype_mode()
+
+    def _update_prototype_mode(self) -> None:
+        provenances = (
+            self.classifier.training_data_provenance,
+            self.forgery_detector.training_data_provenance,
+        )
+        self.prototype_mode = any(
+            not isinstance(provenance, str)
+            or not provenance.strip()
+            or provenance.casefold().startswith(("synthetic-only", "unreported"))
+            for provenance in provenances
+        )
 
     def reload_models(self) -> None:
         self.classifier.reload()
         self.forgery_detector.reload()
+        self._update_prototype_mode()
 
     def process_document(
         self,
         doc_id: str,
         file_bytes: bytes,
         filename: str,
-        skip_ocr: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
+        classifier_available = self.classifier.is_trained
+        forgery_detector_available = self.forgery_detector.is_trained
+        models_validated = classifier_available and forgery_detector_available and not self.prototype_mode
 
         # 1. Preprocessing (Section III-A): keeps original upload intact for forensics
         bundle: PreprocessedBundle = preprocess_document(file_bytes, filename)
 
-        # 2. Document Classification via ViT-B/16 (Section III-B)
-        cls_res: ClassificationResult = self.classifier.predict(bundle.vit_input_rgb_224)
-
-        # 3. OCR & NLP Information Extraction + Format Validation (Section III-C)
-        if skip_ocr:
-            ocr_res = OCRExtractionResult(
-                engine_used="skipped",
-                raw_text="",
-                avg_confidence=0.9,
-                fields=[],
-                consistency_notes=[],
-                validation_penalty_v=0.0,
-                all_validations_passed=True,
-            )
-        else:
-            ocr_res = self.ocr_nlp.extract_and_validate(bundle.enhanced_bgr, cls_res.predicted_class)
-
-        # 4. Hybrid Forgery Detection on ORIGINAL upload (Section III-D)
+        # 2. Generate forensic maps even when validated model checkpoints are unavailable.
         meta_report: MetadataReport = inspect_metadata(file_bytes, filename)
         forensic_maps: ForensicMaps = extract_forensic_maps(bundle.original_bgr)
-        forgery_res: ForgeryAnalysisResult = self.forgery_detector.analyze(
-            original_bgr=bundle.original_bgr,
-            maps=forensic_maps,
-            metadata_risk_m=meta_report.risk_score,
-            field_penalty_v=ocr_res.validation_penalty_v,
-        )
 
-        # 5. Confidence-Based Routing (Section III-E)
-        routing: RoutingDecision = decide_routing(forgery_res.fused_score_s, cls_res, ocr_res)
-
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-        # Persist visual outputs for dashboard inspection
         out_dir = settings.UPLOADS_DIR / doc_id
         out_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out_dir / "original.png"), bundle.original_bgr)
-        cv2.imwrite(str(out_dir / "enhanced.png"), bundle.enhanced_bgr)
-        cv2.imwrite(str(out_dir / "ela.png"), cv2.cvtColor(forensic_maps.ela_vis, cv2.COLOR_RGB2BGR))
-        cv2.imwrite(str(out_dir / "edge.png"), forensic_maps.edge_vis)
-        cv2.imwrite(str(out_dir / "freq.png"), forensic_maps.freq_vis)
-        if forgery_res.heatmap_rgb is not None:
-            cv2.imwrite(str(out_dir / "heatmap.png"), cv2.cvtColor(forgery_res.heatmap_rgb, cv2.COLOR_RGB2BGR))
-        if forgery_res.overlay_bgr is not None:
-            cv2.imwrite(str(out_dir / "overlay.png"), forgery_res.overlay_bgr)
+        artifacts = {
+            "original.png": bundle.original_bgr,
+            "enhanced.png": bundle.enhanced_bgr,
+            "ela.png": cv2.cvtColor(forensic_maps.ela_vis, cv2.COLOR_RGB2BGR),
+            "edge.png": forensic_maps.edge_vis,
+            "freq.png": forensic_maps.freq_vis,
+        }
+        for artifact_name, image in artifacts.items():
+            if not cv2.imwrite(str(out_dir / artifact_name), image):
+                raise RuntimeError(f"Unable to write document artifact: {out_dir / artifact_name}")
+
+        # 3. Available checkpoints can produce previews, but only validated ones may drive OCR or routing.
+        if classifier_available:
+            cls_res = self.classifier.predict(bundle.vit_input_rgb_224)
+        else:
+            cls_res = ClassificationResult(predicted_class="", confidence=0.0, probabilities={})
+
+        # 4. OCR remains available without a classifier; type cues stay unverified suggestions.
+        ocr_class = cls_res.predicted_class if models_validated else "Unknown"
+        ocr_res: OCRExtractionResult = self.ocr_nlp.extract_and_validate(bundle.enhanced_bgr, ocr_class)
+
+        if forgery_detector_available:
+            forgery_res: ForgeryAnalysisResult = self.forgery_detector.analyze(
+                original_bgr=bundle.original_bgr,
+                maps=forensic_maps,
+                metadata_risk_m=meta_report.risk_score,
+                field_penalty_v=ocr_res.validation_penalty_v,
+            )
+            for artifact_name, image in (
+                ("heatmap.png", forgery_res.heatmap_rgb),
+                ("overlay.png", forgery_res.overlay_bgr),
+            ):
+                if image is not None:
+                    output_image = (
+                        cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                        if artifact_name == "heatmap.png"
+                        else image
+                    )
+                    if not cv2.imwrite(str(out_dir / artifact_name), output_image):
+                        raise RuntimeError(f"Unable to write document artifact: {out_dir / artifact_name}")
+            if not models_validated:
+                forgery_res.verdict = "PROTOTYPE_SCORE"
+        else:
+            forgery_res = ForgeryAnalysisResult(
+                cnn_score_pc=None,
+                ela_stat_e=round(forensic_maps.ela_stat, 4),
+                metadata_risk_m=meta_report.risk_score,
+                field_penalty_v=ocr_res.validation_penalty_v,
+                fused_score_s=None,
+                verdict="UNAVAILABLE",
+            )
+
+        # 5. Confidence-Based Routing (Section III-E)
+        routing: RoutingDecision = decide_routing(
+            forgery_res.fused_score_s or 0.0,
+            cls_res,
+            ocr_res,
+            prototype_mode=not models_validated,
+        )
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
             "doc_id": doc_id,
             "filename": filename,
             "source_format": bundle.source_format,
             "processing_time_ms": elapsed_ms,
-            "model_version": settings.MODEL_VERSION,
+            "model_version": (
+                settings.MODEL_VERSION
+                if models_validated
+                else "prototype-preview-unvalidated"
+                if classifier_available or forgery_detector_available
+                else "forensics-only-unvalidated"
+            ),
             "quality": asdict(bundle.quality),
             "classification": {
-                "predicted_class": cls_res.predicted_class,
-                "confidence": cls_res.confidence,
-                "probabilities": cls_res.probabilities,
+                "predicted_class": cls_res.predicted_class if classifier_available else None,
+                "confidence": cls_res.confidence if classifier_available else None,
+                "probabilities": cls_res.probabilities if classifier_available else {},
             },
             "extraction": {
                 "engine_used": ocr_res.engine_used,

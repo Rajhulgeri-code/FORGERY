@@ -1,0 +1,10 @@
+{
+  "source": "locally generated copy-move edits of visibly synthetic classification documents",
+  "data_type": "synthetic",
+  "license": "locally generated",
+  "labels_verified": false,
+  "intended_use_authorized": false,
+  "split_strategy": "source_disjoint",
+  "source_disjoint_verified": false,
+  "validation_scope": "synthetic-only; not evidence of real-document forgery accuracy"
+}

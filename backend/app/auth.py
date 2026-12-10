@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -31,6 +31,7 @@ REVIEWER_USERS: Dict[str, Dict[str, str]] = {
         "role": "BANK_INTEGRATION",
     },
 }
+VALID_ROLES = {"SENIOR_REVIEWER", "COMPLIANCE_OFFICER", "BANK_INTEGRATION"}
 
 
 def create_access_token(subject: str, name: str, role: str) -> str:
@@ -51,10 +52,13 @@ def verify_token_string(token: str) -> Dict[str, str]:
         sub = payload.get("sub")
         if not sub:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication token.")
+        role = str(payload.get("role", "REVIEWER"))
+        if role not in VALID_ROLES:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication role.")
         return {
             "sub": str(sub),
             "name": str(payload.get("name", sub)),
-            "role": str(payload.get("role", "REVIEWER")),
+            "role": role,
         }
     except JWTError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token.") from exc
@@ -79,3 +83,15 @@ def get_current_actor(
             detail="Missing Bearer token or X-API-Key header.",
         )
     return verify_token_string(token)
+
+
+def require_roles(*allowed_roles: str) -> Callable:
+    def role_dependency(actor: Dict[str, str] = Depends(get_current_actor)) -> Dict[str, str]:
+        if actor["role"] not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your account does not have permission to perform this action.",
+            )
+        return actor
+
+    return role_dependency

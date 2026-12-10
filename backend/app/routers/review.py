@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from backend.app.auth import get_current_actor
+from backend.app.auth import get_current_actor, require_roles
 from backend.app.config import settings
 from backend.app.database import DB_BACKEND, get_db
 from backend.app.models import AuditLogRecord, DocumentRecord
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/api/v1/review", tags=["Review & Audit"])
 @router.get("/metrics", response_model=DashboardMetricsOut)
 def get_dashboard_metrics(
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     total = db.query(func.count(DocumentRecord.id)).scalar() or 0
     cleared = db.query(func.count(DocumentRecord.id)).filter(DocumentRecord.routing_decision == "CLEARED").scalar() or 0
@@ -57,7 +57,7 @@ def get_dashboard_metrics(
 def get_review_queue(
     include_resolved: bool = Query(default=False),
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     q = db.query(DocumentRecord).filter(
         DocumentRecord.routing_decision.in_(["MANUAL_REVIEW", "FLAGGED_FORGERY"])
@@ -73,7 +73,7 @@ def submit_review_decision(
     doc_id: str,
     payload: ReviewDecisionRequest,
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("SENIOR_REVIEWER", "COMPLIANCE_OFFICER")),
 ):
     doc = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
     if not doc:
@@ -96,7 +96,7 @@ def submit_review_decision(
     db.add(audit)
     db.commit()
     db.refresh(doc)
-    return _to_detail(doc)
+    return _to_detail(doc, include_audit=actor["role"] == "COMPLIANCE_OFFICER")
 
 
 @router.get("/audit-logs", response_model=List[AuditLogOut])
@@ -104,7 +104,7 @@ def list_audit_logs(
     document_id: Optional[str] = None,
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
-    actor: dict = Depends(get_current_actor),
+    actor: dict = Depends(require_roles("COMPLIANCE_OFFICER")),
 ):
     q = db.query(AuditLogRecord)
     if document_id:

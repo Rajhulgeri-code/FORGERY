@@ -141,11 +141,11 @@ class LocalizationBox:
 
 @dataclass
 class ForgeryAnalysisResult:
-    cnn_score_pc: float
+    cnn_score_pc: float | None
     ela_stat_e: float
     metadata_risk_m: float
     field_penalty_v: float
-    fused_score_s: float
+    fused_score_s: float | None
     verdict: str
     boxes: List[LocalizationBox] = field(default_factory=list)
     heatmap_rgb: np.ndarray | None = None
@@ -294,19 +294,31 @@ class HybridForgeryDetectorService:
             "w4": 1.1,
             "b": -2.8,
         }
+        self.training_data_provenance = "unreported"
+        self.is_prototype = True
         self.is_trained = False
         self._load_model()
 
     def _load_model(self) -> None:
-        model = MultiBranchForgeryCNN(active_branches=("rgb", "ela", "edge", "freq"))
-        if self.checkpoint_path.exists():
-            ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
-            model.load_state_dict(ckpt["model_state_dict"])
-            if "fusion_weights" in ckpt:
-                self.fusion_weights = ckpt["fusion_weights"]
-            self.is_trained = True
-        else:
+        if not self.checkpoint_path.is_file():
+            self.model = None
+            self.training_data_provenance = "unreported"
+            self.is_prototype = True
             self.is_trained = False
+            return
+
+        model = MultiBranchForgeryCNN(active_branches=("rgb", "ela", "edge", "freq"))
+        ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+        self.training_data_provenance = ckpt.get("training_data_provenance", "unreported")
+        self.is_prototype = (
+            not isinstance(self.training_data_provenance, str)
+            or not self.training_data_provenance.strip()
+            or self.training_data_provenance.casefold().startswith(("synthetic-only", "unreported"))
+        )
+        model.load_state_dict(ckpt["model_state_dict"])
+        if "fusion_weights" in ckpt:
+            self.fusion_weights = ckpt["fusion_weights"]
+        self.is_trained = True
         model.to(self.device)
         model.eval()
         self.model = model
@@ -328,8 +340,7 @@ class HybridForgeryDetectorService:
         field_penalty_v: float,
     ) -> ForgeryAnalysisResult:
         if self.model is None:
-            self._load_model()
-        assert self.model is not None
+            raise RuntimeError("The hybrid forgery detector has no trained checkpoint.")
 
         tensors = prepare_cnn_tensors(maps, self.device)
         with torch.no_grad():
@@ -345,7 +356,9 @@ class HybridForgeryDetectorService:
         )
         final_s = self.fuse_score(p_c, maps.ela_stat, metadata_risk_m, field_penalty_v)
 
-        if final_s >= settings.TAU_HIGH:
+        if self.is_prototype:
+            verdict = "PROTOTYPE_SCORE"
+        elif final_s >= settings.TAU_HIGH:
             verdict = "FORGED"
         elif final_s <= settings.TAU_LOW:
             verdict = "GENUINE"

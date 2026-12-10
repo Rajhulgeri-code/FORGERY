@@ -1,6 +1,7 @@
 """Train & Evaluate 4-Branch Hybrid Forgery Detector, Logistic Fusion, Ablations & Robustness (Section V-D, V-E)."""
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import time
@@ -16,8 +17,11 @@ from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_sc
 from torch.utils.data import DataLoader, Dataset
 
 from backend.app.config import settings
+from backend.ml.data_provenance import require_real_labeled_provenance
 from backend.ml.forensics import compute_ela, extract_forensic_maps, inspect_metadata
 from backend.ml.hybrid_detector import MultiBranchForgeryCNN, compute_gradcam_and_boxes
+
+MINIMUM_FORGERY_METRIC = 0.90
 
 
 class ForgeryDataset(Dataset):
@@ -216,7 +220,17 @@ def _eval_binary(y_true: np.ndarray, scores: np.ndarray, threshold: float = 0.5)
     }
 
 
-def run_forgery_training(epochs: int = 8, batch_size: int = 32) -> Dict:
+def run_forgery_training(
+    epochs: int = 8,
+    batch_size: int = 32,
+    full_only: bool = False,
+    training_data_provenance: str = "unspecified",
+) -> Dict:
+    require_real_labeled_provenance(
+        settings.DATASET_DIR,
+        "forgery_data_provenance.json",
+        training_data_provenance,
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Training hybrid forgery detector on device: {device}")
     t0 = time.perf_counter()
@@ -235,25 +249,39 @@ def run_forgery_training(epochs: int = 8, batch_size: int = 32) -> Dict:
     # Ablation variants (Table IV)
     ablations = []
 
-    # 1. CNN only (RGB)
-    m_rgb, col_rgb = _train_cnn_variant(("rgb",), loaders, device, epochs=max(4, epochs - 2))
-    iou_rgb = _compute_localization_iou(m_rgb, splits["test"], settings.DATASET_DIR, device)
-    ablations.append({"variant": "CNN only (RGB)", **_eval_binary(col_rgb["test_y"], col_rgb["test_p"]), "iou": iou_rgb})
+    if not full_only:
+        # 1. CNN only (RGB)
+        m_rgb, col_rgb = _train_cnn_variant(("rgb",), loaders, device, epochs=max(4, epochs - 2))
+        iou_rgb = _compute_localization_iou(m_rgb, splits["test"], settings.DATASET_DIR, device)
+        ablations.append({"variant": "CNN only (RGB)", **_eval_binary(col_rgb["test_y"], col_rgb["test_p"]), "iou": iou_rgb})
 
-    # 2. CNN (RGB + ELA)
-    m_rgb_ela, col_rgb_ela = _train_cnn_variant(("rgb", "ela"), loaders, device, epochs=max(4, epochs - 2))
-    iou_rgb_ela = _compute_localization_iou(m_rgb_ela, splits["test"], settings.DATASET_DIR, device)
-    ablations.append({"variant": "CNN (RGB + ELA)", **_eval_binary(col_rgb_ela["test_y"], col_rgb_ela["test_p"]), "iou": iou_rgb_ela})
+        # 2. CNN (RGB + ELA)
+        m_rgb_ela, col_rgb_ela = _train_cnn_variant(("rgb", "ela"), loaders, device, epochs=max(4, epochs - 2))
+        iou_rgb_ela = _compute_localization_iou(m_rgb_ela, splits["test"], settings.DATASET_DIR, device)
+        ablations.append({"variant": "CNN (RGB + ELA)", **_eval_binary(col_rgb_ela["test_y"], col_rgb_ela["test_p"]), "iou": iou_rgb_ela})
 
-    # 3. Edge branch added (RGB + ELA + Edge)
-    m_edge, col_edge = _train_cnn_variant(("rgb", "ela", "edge"), loaders, device, epochs=max(5, epochs - 1))
-    iou_edge = _compute_localization_iou(m_edge, splits["test"], settings.DATASET_DIR, device)
-    ablations.append({"variant": "Edge branch", **_eval_binary(col_edge["test_y"], col_edge["test_p"]), "iou": iou_edge})
+        # 3. Edge branch added (RGB + ELA + Edge)
+        m_edge, col_edge = _train_cnn_variant(("rgb", "ela", "edge"), loaders, device, epochs=max(5, epochs - 1))
+        iou_edge = _compute_localization_iou(m_edge, splits["test"], settings.DATASET_DIR, device)
+        ablations.append({"variant": "Edge branch", **_eval_binary(col_edge["test_y"], col_edge["test_p"]), "iou": iou_edge})
 
     # 4. Full 4-branch CNN (RGB + ELA + Edge + Frequency)
     ckpt_path = settings.MODELS_DIR / "hybrid_forgery.pt"
-    m_full, col_full = _train_cnn_variant(("rgb", "ela", "edge", "freq"), loaders, device, epochs=epochs, save_path=ckpt_path)
-    iou_full = _compute_localization_iou(m_full, splits["test"], settings.DATASET_DIR, device)
+    candidate_path = settings.MODELS_DIR / "hybrid_forgery.candidate.pt"
+    m_full, col_full = _train_cnn_variant(
+        ("rgb", "ela", "edge", "freq"),
+        loaders,
+        device,
+        epochs=epochs,
+        save_path=candidate_path,
+    )
+    iou_full = _compute_localization_iou(
+        m_full,
+        splits["test"],
+        settings.DATASET_DIR,
+        device,
+        max_samples=30 if full_only else 120,
+    )
 
     # ELA-only & Metadata-only single-signal baselines (calibrated on val)
     lr_ela = LogisticRegression().fit(col_full["val_e"][:, None], col_full["val_y"])
@@ -276,19 +304,32 @@ def run_forgery_training(epochs: int = 8, batch_size: int = 32) -> Dict:
     full_test_scores = fusion_clf.predict_proba(X_test)[:, 1]
 
     # Save fusion weights inside final checkpoint
-    ckpt_data = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_data = torch.load(candidate_path, map_location="cpu", weights_only=False)
     ckpt_data["fusion_weights"] = fusion_weights
-    torch.save(ckpt_data, ckpt_path)
+    ckpt_data["training_data_provenance"] = training_data_provenance
+    torch.save(ckpt_data, candidate_path)
 
-    ablations_final = [
-        {"variant": "ELA only", **_eval_binary(col_full["test_y"], ela_test_scores), "iou": None},
-        {"variant": "Metadata only", **_eval_binary(col_full["test_y"], meta_test_scores), "iou": None},
-        ablations[0],
-        ablations[1],
-        ablations[2],
-        {"variant": "Frequency branch", **_eval_binary(col_full["test_y"], col_full["test_p"]), "iou": iou_full},
-        {"variant": "Full hybrid (+ metadata, fusion)", **_eval_binary(col_full["test_y"], full_test_scores), "iou": iou_full},
-    ]
+    full_result = {
+        "variant": "Full hybrid (+ metadata, fusion)",
+        **_eval_binary(col_full["test_y"], full_test_scores),
+        "iou": iou_full,
+    }
+    forgery_promoted = all(
+        full_result[metric] > MINIMUM_FORGERY_METRIC
+        for metric in ("accuracy", "precision", "recall")
+    )
+    if full_only:
+        ablations_final = [full_result]
+    else:
+        ablations_final = [
+            {"variant": "ELA only", **_eval_binary(col_full["test_y"], ela_test_scores), "iou": None},
+            {"variant": "Metadata only", **_eval_binary(col_full["test_y"], meta_test_scores), "iou": None},
+            ablations[0],
+            ablations[1],
+            ablations[2],
+            {"variant": "Frequency branch", **_eval_binary(col_full["test_y"], col_full["test_p"]), "iou": iou_full},
+            full_result,
+        ]
 
     # Robustness Evaluation (Table V): Clean, JPEG recompression, Gaussian blur, Additive noise, Inpainting
     def _jpeg_recomp(bgr: np.ndarray) -> np.ndarray:
@@ -352,15 +393,57 @@ def run_forgery_training(epochs: int = 8, batch_size: int = 32) -> Dict:
         "fusion_weights": fusion_weights,
         "ablations": ablations_final,
         "robustness": robustness,
+        "training_data_provenance": training_data_provenance,
+        "split_sample_counts": {name: len(rows) for name, rows in splits.items()},
+        "validation_auc": round(float(ckpt_data["val_auc"]), 4),
         "manual_review_rate": round(routed_manual * 100.0, 2),
+        "promotion_gate": {
+            "minimum_test_accuracy_precision_recall": MINIMUM_FORGERY_METRIC,
+            "promoted": forgery_promoted,
+        },
         "thresholds": {"tau_l": settings.TAU_LOW, "tau_h": settings.TAU_HIGH},
         "train_seconds": round(time.perf_counter() - t0, 1),
     }
     out_file = settings.EVAL_DIR / "forgery_results.json"
     out_file.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    if forgery_promoted:
+        candidate_path.replace(ckpt_path)
+        metadata_file = settings.MODELS_DIR / "hybrid_forgery.metadata.json"
+        metadata_file.write_text(
+            json.dumps(
+                {
+                    "training_data_provenance": training_data_provenance,
+                    "manifest": "dataset/forgery_manifest.csv",
+                    "split_sample_counts": output["split_sample_counts"],
+                    "validation_auc": output["validation_auc"],
+                    "test_metrics": {
+                        metric: full_result[metric]
+                        for metric in ("accuracy", "precision", "recall", "f1", "roc_auc")
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    elif candidate_path.exists():
+        candidate_path.unlink()
+        print(
+            "Forgery candidate not promoted: held-out test accuracy, precision, and recall must all exceed "
+            f"{MINIMUM_FORGERY_METRIC:.0%}. The previous checkpoint is unchanged."
+        )
     print("Saved forgery evaluation to", out_file)
     return output
 
 
 if __name__ == "__main__":
-    run_forgery_training()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--training-data-provenance", required=True)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=16)
+    args = parser.parse_args()
+    run_forgery_training(
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        full_only=True,
+        training_data_provenance=args.training_data_provenance,
+    )
