@@ -5,6 +5,7 @@ import {
   Eye,
   FileWarning,
   Layers,
+  Loader2,
   ShieldAlert,
   ShieldCheck,
   ThumbsDown,
@@ -88,8 +89,10 @@ export default function DocumentInspector({ doc, onDecisionSubmitted, canReview,
   }
 
   const prototypeScore = doc.forgery_verdict === 'PROTOTYPE_SCORE';
+  const processing = doc.status === 'QUEUED' || doc.status === 'PROCESSING';
   const unvalidatedModels = prototypeMode || prototypeScore || doc.forgery_verdict === 'UNAVAILABLE' || !doc.predicted_class;
   const experimentalClassPreview = unvalidatedModels && Boolean(doc.predicted_class);
+  const siglipPreview = experimentalClassPreview && doc.model_version === 'siglip2-zero-shot-preview';
   const experimentalForgeryPreview = unvalidatedModels && prototypeScore && doc.fused_score_s != null;
   const hasExperimentalPreview = experimentalClassPreview || experimentalForgeryPreview;
   const badge = routingBadge(doc.routing_decision, unvalidatedModels, doc.review_status);
@@ -164,7 +167,9 @@ export default function DocumentInspector({ doc, onDecisionSubmitted, canReview,
             <div className="text-[11px] uppercase tracking-wider text-[#6D7A74] font-semibold">
               {unvalidatedModels
                 ? experimentalClassPreview
-                  ? 'Experimental Class Suggestion · Not Validated'
+                  ? siglipPreview
+                    ? 'SigLIP2 Zero-shot Suggestion · Not Validated'
+                    : 'Experimental Class Suggestion · Not Validated'
                   : typeCue ? 'OCR Text Cue · Unverified' : 'Document Type · Not Determined'
                 : 'Predicted Category'}
             </div>
@@ -176,7 +181,9 @@ export default function DocumentInspector({ doc, onDecisionSubmitted, canReview,
             {unvalidatedModels ? (
               <div className="text-[12px] text-[#5B6761]">
                 {experimentalClassPreview
-                  ? `Prototype confidence: ${((doc.classification_confidence ?? 0) * 100).toFixed(1)}% · not validated`
+                  ? siglipPreview
+                    ? `Relative prompt match: ${((doc.classification_confidence ?? 0) * 100).toFixed(1)}% · uncalibrated`
+                    : `Prototype confidence: ${((doc.classification_confidence ?? 0) * 100).toFixed(1)}% · not validated`
                   : typeCue
                     ? 'Text match only; confirm the document type manually.'
                     : 'No reliable OCR type cue; no model preview is available.'}
@@ -186,9 +193,28 @@ export default function DocumentInspector({ doc, onDecisionSubmitted, canReview,
                 Conf: {((doc.classification_confidence ?? 0) * 100).toFixed(1)}% · {doc.processing_time_ms ?? 0} ms
               </div>
             )}
+            {experimentalClassPreview && typeCue && typeCue !== doc.predicted_class && (
+              <div className="mt-1 text-[11px] leading-relaxed text-amber-800">
+                OCR text cue says {typeCue}; it differs from the image-model suggestion. Verify both manually.
+              </div>
+            )}
           </div>
         </div>
       </div>
+
+      {processing && (
+        <div role="status" className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-[13px] text-sky-900">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          {doc.status === 'QUEUED'
+            ? 'Document queued for analysis…'
+            : 'Classifying, extracting text, and generating forensic checks…'}
+        </div>
+      )}
+      {doc.status === 'FAILED' && doc.error_message && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-800">
+          Analysis failed: {doc.error_message}
+        </div>
+      )}
 
       {/* Visual Forensics & Risk Score Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
@@ -267,52 +293,28 @@ export default function DocumentInspector({ doc, onDecisionSubmitted, canReview,
         {/* Right: Hybrid Score Fusion + ViT Probabilities + Metadata (5 cols) */}
         <div className="xl:col-span-5 space-y-4">
           {unvalidatedModels ? (
-            <div className="space-y-4">
-              <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-[13px] text-amber-950">
-                <div className="font-semibold">
-                  {hasExperimentalPreview ? 'Experimental model preview · not a verdict' : 'Model preview unavailable'}
+            experimentalClassPreview && (
+              <div className="rounded-2xl border border-[#E4E7E1] bg-white p-4">
+                <div className="text-[13px] font-semibold text-[#111815] mb-2.5">
+                  {siglipPreview
+                    ? 'SigLIP2 Zero-shot Prompt Matches · Relative, Uncalibrated'
+                    : 'ViT-B/16 Prototype Class Distribution'}
                 </div>
-                <p className="mt-1 leading-relaxed">
-                  Current checkpoints were trained on synthetic-only data and are not validated on real documents.
-                  These outputs are for testing only; they cannot confirm authenticity or manipulation, and every
-                  document still requires human review.
-                  ELA, edge, frequency, and Grad-CAM maps are visual diagnostics, not proof.
-                </p>
-              </div>
-              {experimentalForgeryPreview && (
-                <div className="rounded-2xl border border-[#E4E7E1] bg-white p-4">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-[13px] font-semibold text-[#111815]">Prototype forgery-model score</span>
-                    <span className="text-[18px] font-mono font-bold text-amber-800 tabular-nums">
-                      {(fused * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-[#5B6761]">
-                    Synthetic-data prototype score only; not calibrated as a real-document probability.
-                  </p>
-                </div>
-              )}
-              {experimentalClassPreview && (
-                <div className="rounded-2xl border border-[#E4E7E1] bg-white p-4">
-                  <div className="text-[13px] font-semibold text-[#111815] mb-2.5">
-                    ViT-B/16 Prototype Class Distribution
-                  </div>
-                  <div className="space-y-2">
-                    {topProbs.map(([cls, p]) => (
-                      <div key={cls} className="flex items-center gap-2 text-[12px]">
-                        <span className="w-32 truncate text-[#425049]">{cls}</span>
-                        <div className="flex-1 h-2 rounded-full bg-[#F0F2EE] overflow-hidden">
-                          <div className="h-full bg-amber-600 rounded-full" style={{ width: `${(p * 100).toFixed(1)}%` }} />
-                        </div>
-                        <span className="w-12 text-right font-mono text-[11px] text-[#111815] tabular-nums">
-                          {(p * 100).toFixed(1)}%
-                        </span>
+                <div className="space-y-2">
+                  {topProbs.map(([cls, p]) => (
+                    <div key={cls} className="flex items-center gap-2 text-[12px]">
+                      <span className="w-32 truncate text-[#425049]">{cls}</span>
+                      <div className="flex-1 h-2 rounded-full bg-[#F0F2EE] overflow-hidden">
+                        <div className="h-full bg-amber-600 rounded-full" style={{ width: `${(p * 100).toFixed(1)}%` }} />
                       </div>
-                    ))}
-                  </div>
+                      <span className="w-12 text-right font-mono text-[11px] text-[#111815] tabular-nums">
+                        {(p * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  ))}
                 </div>
-              )}
-            </div>
+              </div>
+            )
           ) : (
           <>
           {/* Hybrid Score Card */}

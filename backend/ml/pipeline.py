@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict
@@ -20,7 +21,9 @@ from backend.ml.forensics import (
 from backend.ml.hybrid_detector import ForgeryAnalysisResult, HybridForgeryDetectorService
 from backend.ml.ocr_nlp import OCRExtractionResult, OCRNLPService
 from backend.ml.preprocessing import PreprocessedBundle, preprocess_document
+from backend.ml.zero_shot_document_classifier import SiglipZeroShotDocumentClassifier
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class RoutingDecision:
@@ -94,6 +97,7 @@ class VerificationPipeline:
 
     def __init__(self) -> None:
         self.classifier = DocumentClassifierService()
+        self.zero_shot_classifier = SiglipZeroShotDocumentClassifier()
         self.ocr_nlp = OCRNLPService()
         self.forgery_detector = HybridForgeryDetectorService()
         self.prototype_mode = True
@@ -147,15 +151,38 @@ class VerificationPipeline:
             if not cv2.imwrite(str(out_dir / artifact_name), image):
                 raise RuntimeError(f"Unable to write document artifact: {out_dir / artifact_name}")
 
-        # 3. Available checkpoints can produce previews, but only validated ones may drive OCR or routing.
-        if classifier_available:
+        # 3. SigLIP 2 is a local, pretrained visual baseline for prototype class suggestions.
+        zero_shot_error = None
+        using_zero_shot = False
+        if not models_validated:
+            try:
+                rgb_image = cv2.cvtColor(bundle.enhanced_bgr, cv2.COLOR_BGR2RGB)
+                cls_res = self.zero_shot_classifier.predict(rgb_image)
+                using_zero_shot = True
+            except (ImportError, OSError) as exc:
+                logger.warning("SigLIP 2 preview is unavailable: %s", exc)
+                zero_shot_error = str(exc)
+        if models_validated:
+            cls_res = self.classifier.predict(bundle.vit_input_rgb_224)
+        elif not using_zero_shot and classifier_available:
             cls_res = self.classifier.predict(bundle.vit_input_rgb_224)
         else:
-            cls_res = ClassificationResult(predicted_class="", confidence=0.0, probabilities={})
+            if not using_zero_shot:
+                cls_res = ClassificationResult(predicted_class="", confidence=0.0, probabilities={})
+        classification_available = classifier_available or using_zero_shot
 
         # 4. OCR remains available without a classifier; type cues stay unverified suggestions.
         ocr_class = cls_res.predicted_class if models_validated else "Unknown"
         ocr_res: OCRExtractionResult = self.ocr_nlp.extract_and_validate(bundle.enhanced_bgr, ocr_class)
+        if zero_shot_error:
+            fallback = (
+                "The legacy classifier uses synthetic-only training data."
+                if classifier_available
+                else "No visual class suggestion is available."
+            )
+            ocr_res.consistency_notes.append(
+                f"Pretrained SigLIP 2 preview unavailable: {zero_shot_error[:240]} {fallback}"
+            )
 
         if forgery_detector_available:
             forgery_res: ForgeryAnalysisResult = self.forgery_detector.analyze(
@@ -206,15 +233,19 @@ class VerificationPipeline:
             "model_version": (
                 settings.MODEL_VERSION
                 if models_validated
+                else "siglip2-zero-shot-preview"
+                if using_zero_shot
+                else "synthetic-classifier-preview"
+                if classifier_available
                 else "prototype-preview-unvalidated"
-                if classifier_available or forgery_detector_available
+                if forgery_detector_available
                 else "forensics-only-unvalidated"
             ),
             "quality": asdict(bundle.quality),
             "classification": {
-                "predicted_class": cls_res.predicted_class if classifier_available else None,
-                "confidence": cls_res.confidence if classifier_available else None,
-                "probabilities": cls_res.probabilities if classifier_available else {},
+                "predicted_class": cls_res.predicted_class if classification_available else None,
+                "confidence": cls_res.confidence if classification_available else None,
+                "probabilities": cls_res.probabilities if classification_available else {},
             },
             "extraction": {
                 "engine_used": ocr_res.engine_used,

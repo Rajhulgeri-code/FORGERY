@@ -103,7 +103,7 @@ export const api = {
   uploadDocument: (file) => {
     const form = new FormData();
     form.append('file', file);
-    return apiFetch('/api/v1/documents/upload?wait=true', { method: 'POST', body: form });
+    return apiFetch('/api/v1/documents/upload?wait=false', { method: 'POST', body: form });
   },
   getReviewQueue: (includeResolved = false) =>
     apiFetch(`/api/v1/review/queue?include_resolved=${includeResolved}`),

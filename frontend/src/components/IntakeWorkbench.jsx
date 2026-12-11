@@ -20,6 +20,7 @@ export default function IntakeWorkbench({
   onDecisionSubmitted,
   canReview,
   prototypeMode = false,
+  processingError = '',
 }) {
   const fileInputRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -32,7 +33,7 @@ export default function IntakeWorkbench({
     setBusyLabel(`Analyzing ${files[0].name}...`);
     try {
       const result = await api.uploadDocument(files[0]);
-      onUploaded(result);
+      await onUploaded(result);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -99,9 +100,9 @@ export default function IntakeWorkbench({
             )}
           </div>
 
-          {error && (
+          {(error || processingError) && (
             <div className="mt-3 text-[12px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-              {error}
+              {error || processingError}
             </div>
           )}
 

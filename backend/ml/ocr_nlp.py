@@ -17,6 +17,11 @@ import cv2
 import numpy as np
 
 from backend.app.config import settings
+from backend.ml.local_document_ai import (
+    LocalPaddleOCR,
+    LocalQwenFieldExtractor,
+    _find_verbatim_source_span,
+)
 
 logger = logging.getLogger(__name__)
 OCR_LANGUAGES = ["en", "hi"]
@@ -173,14 +178,66 @@ def infer_document_type_from_ocr_text(raw_text: str) -> Optional[str]:
     return ordered[0][0]
 
 
+def _assemble_ocr_lines(boxes: List[Dict[str, Any]]) -> str:
+    """Reconstruct reading lines from word-level OCR boxes in visual order."""
+    groups: List[Dict[str, Any]] = []
+    for box in sorted(boxes, key=lambda item: (item["bbox"][1] + item["bbox"][3] / 2, item["bbox"][0])):
+        x, y, width, height = box["bbox"]
+        center_y = y + height / 2
+        matching_group = None
+        matching_distance = float("inf")
+        for group in groups:
+            group_height = max(1.0, group["height"] / len(group["boxes"]))
+            distance = abs(center_y - group["center_y"])
+            if distance <= max(6.0, 0.65 * max(height, group_height)) and distance < matching_distance:
+                matching_group = group
+                matching_distance = distance
+        if matching_group is None:
+            groups.append({"center_y": center_y, "height": float(height), "boxes": [box]})
+        else:
+            matching_group["boxes"].append(box)
+            matching_group["center_y"] = sum(
+                item["bbox"][1] + item["bbox"][3] / 2 for item in matching_group["boxes"]
+            ) / len(matching_group["boxes"])
+            matching_group["height"] += height
+
+    return "\n".join(
+        " ".join(item["text"].strip() for item in sorted(group["boxes"], key=lambda item: item["bbox"][0]))
+        for group in sorted(groups, key=lambda item: item["center_y"])
+        if any(item["text"].strip() for item in group["boxes"])
+    )
+
+
+def _ocr_candidate_score(raw_text: str, confidence: float) -> float:
+    """Balance OCR confidence with document-text coverage and structured tokens."""
+    text = raw_text.upper()
+    characters = sum(character.isalnum() for character in text)
+    structured_matches = sum(
+        bool(re.search(pattern, text))
+        for pattern in (
+            r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
+            r"\b[2-9][0-9]{3}\s?[0-9]{4}\s?[0-9]{4}\b",
+            r"\b[A-Z]{4}0[A-Z0-9]{6}\b",
+            r"\b\d{2}[/-]\d{2}[/-]\d{4}\b",
+        )
+    )
+    return (
+        0.55 * confidence
+        + 0.30 * min(characters / 160.0, 1.0)
+        + 0.15 * min(structured_matches / 2.0, 1.0)
+    )
+
+
 class OCRNLPService:
-    """Lazy-initialized EasyOCR + Tesseract fallback + spaCy/NLTK NLP extraction service."""
+    """Local ensemble OCR, document-aware extraction, and format validation."""
 
     def __init__(self) -> None:
         self._easyocr_reader = None
         self._easyocr_failed = False
         self._spacy_nlp = None
         self._spacy_checked = False
+        self._paddle_ocr = LocalPaddleOCR()
+        self._field_extractor = LocalQwenFieldExtractor()
 
     def _get_easyocr(self):
         if self._easyocr_failed:
@@ -214,6 +271,9 @@ class OCRNLPService:
             self._spacy_nlp = None
         return self._spacy_nlp
 
+    def _get_paddleocr(self) -> LocalPaddleOCR:
+        return self._paddle_ocr
+
     def _run_tesseract(self, bgr: np.ndarray) -> Tuple[str, float, List[Dict[str, Any]]]:
         import pytesseract
 
@@ -226,82 +286,188 @@ class OCRNLPService:
 
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         data = pytesseract.image_to_data(rgb, output_type=pytesseract.Output.DICT)
-        words, confs, boxes = [], [], []
+        confs, boxes = [], []
+        lines: Dict[Tuple[int, int, int], List[Tuple[int, str]]] = {}
         for i, txt in enumerate(data.get("text", [])):
             t = txt.strip()
             if not t:
                 continue
             c = float(data["conf"][i])
             conf_norm = max(0.0, min(1.0, c / 100.0)) if c >= 0 else 0.5
-            words.append(t)
             confs.append(conf_norm)
             boxes.append({
                 "text": t,
                 "conf": round(conf_norm, 3),
                 "bbox": [int(data["left"][i]), int(data["top"][i]), int(data["width"][i]), int(data["height"][i])],
             })
-        raw_text = " ".join(words)
+            line_id = (
+                int(data.get("block_num", [0] * len(data["text"]))[i]),
+                int(data.get("par_num", [0] * len(data["text"]))[i]),
+                int(data.get("line_num", [0] * len(data["text"]))[i]),
+            )
+            lines.setdefault(line_id, []).append((int(data["left"][i]), t))
+        raw_text = "\n".join(
+            " ".join(text for _, text in sorted(words, key=lambda item: item[0]))
+            for words in lines.values()
+        )
         avg_conf = float(np.mean(confs)) if confs else 0.0
         return raw_text, avg_conf, boxes
 
+    @staticmethod
+    def _run_easyocr_pass(
+        reader: Any,
+        image_bgr: np.ndarray,
+        scale: float,
+    ) -> Tuple[str, float, List[Dict[str, Any]]]:
+        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        results = reader.readtext(rgb, detail=1, paragraph=False)
+        boxes = []
+        confidences = []
+        for polygon, text, confidence in results:
+            text = text.strip()
+            if not text:
+                continue
+            xs = [int(point[0] / scale) for point in polygon]
+            ys = [int(point[1] / scale) for point in polygon]
+            boxes.append({
+                "text": text,
+                "conf": round(float(confidence), 3),
+                "bbox": [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
+            })
+            confidences.append(float(confidence))
+        raw_text = _assemble_ocr_lines(boxes)
+        avg_confidence = float(np.mean(confidences)) if confidences else 0.0
+        boxes.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+        return raw_text, avg_confidence, boxes
+
+    @staticmethod
+    def _is_confident_easyocr_result(
+        raw_text: str,
+        confidence: float,
+        boxes: List[Dict[str, Any]],
+    ) -> bool:
+        if confidence < 0.82 or len(boxes) < 2:
+            return False
+
+        text = raw_text.upper()
+        characters = sum(character.isalnum() for character in text)
+        has_structured_value = any(
+            re.search(pattern, text)
+            for pattern in (
+                r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
+                r"\b[2-9][0-9]{3}\s?[0-9]{4}\s?[0-9]{4}\b",
+                r"\b[A-Z]{4}0[A-Z0-9]{6}\b",
+                r"\b\d{2}[/-]\d{2}[/-]\d{4}\b",
+            )
+        )
+        return (characters >= 24 and has_structured_value) or (
+            confidence >= 0.90 and characters >= 160 and len(boxes) >= 5
+        )
+
     def recognize_text(self, enhanced_bgr: np.ndarray) -> Tuple[str, str, float, List[Dict[str, Any]]]:
-        """Recognize text using EasyOCR primary with Tesseract fallback (Section III-C 3)."""
-        # Resize very large images cleanly so OCR stays fast (<0.8s)
+        """Compare local PP-OCRv5, EasyOCR, and optional Tesseract text candidates."""
+        # Preserve small print while limiting large uploads to a manageable OCR size.
         h, w = enhanced_bgr.shape[:2]
         scale = 1.0
-        if max(h, w) > 1400:
-            scale = 1400.0 / float(max(h, w))
-        elif max(h, w) < 900:
-            scale = min(3.0, 900.0 / float(max(h, w)))
+        if max(h, w) > 2200:
+            scale = 2200.0 / float(max(h, w))
+        elif max(h, w) < 1200:
+            scale = min(3.5, 1200.0 / float(max(h, w)))
         if scale != 1.0:
             interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
             ocr_img = cv2.resize(enhanced_bgr, (int(w * scale), int(h * scale)), interpolation=interpolation)
         else:
             ocr_img = enhanced_bgr
 
+        candidates: List[Tuple[str, str, float, List[Dict[str, Any]]]] = []
         reader = self._get_easyocr()
-        easyocr_result: Optional[Tuple[str, str, float, List[Dict[str, Any]]]] = None
         if reader is not None:
             try:
-                rgb = cv2.cvtColor(ocr_img, cv2.COLOR_BGR2RGB)
-                results = reader.readtext(rgb, detail=1, paragraph=False)
-                if results:
-                    lines, confs, boxes = [], [], []
-                    for bbox, text, conf in results:
-                        t = text.strip()
-                        if not t:
-                            continue
-                        lines.append(t)
-                        confs.append(float(conf))
-                        xs = [int(p[0] / scale) for p in bbox]
-                        ys = [int(p[1] / scale) for p in bbox]
-                        boxes.append({
-                            "text": t,
-                            "conf": round(float(conf), 3),
-                            "bbox": [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
-                        })
-                    avg_conf = float(np.mean(confs)) if confs else 0.0
-                    if lines:
-                        easyocr_result = ("EasyOCR", "\n".join(lines), avg_conf, boxes)
-                    # If EasyOCR yields low confidence or sparse text, attempt Tesseract fallback
-                    if avg_conf >= 0.45 and len(" ".join(lines)) >= 8:
-                        if easyocr_result is not None:
-                            return easyocr_result
-            except Exception:
-                logger.exception("EasyOCR recognition failed; attempting Tesseract fallback.")
+                raw_text, avg_conf, boxes = self._run_easyocr_pass(reader, ocr_img, scale)
+                if raw_text:
+                    candidates.append(("EasyOCR", raw_text, avg_conf, boxes))
+                    result_score = _ocr_candidate_score(raw_text, avg_conf)
+                    if avg_conf < 0.72 or len(re.findall(r"[A-Za-z0-9]", raw_text)) < 80:
+                        gray = cv2.cvtColor(ocr_img, cv2.COLOR_BGR2GRAY)
+                        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+                        contrast_gray = clahe.apply(gray)
+                        contrast_bgr = cv2.cvtColor(contrast_gray, cv2.COLOR_GRAY2BGR)
+                        retry_text, retry_conf, retry_boxes = self._run_easyocr_pass(
+                            reader, contrast_bgr, scale
+                        )
+                        retry_score = _ocr_candidate_score(retry_text, retry_conf)
+                        if retry_text and retry_score > result_score:
+                            candidates.append((
+                                "EasyOCR (contrast-enhanced)",
+                                retry_text,
+                                retry_conf,
+                                retry_boxes,
+                            ))
+                            result_score = retry_score
 
-        # Fallback to Tesseract
+                        if result_score < 0.62:
+                            thresholded = cv2.adaptiveThreshold(
+                                contrast_gray,
+                                255,
+                                cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY,
+                                31,
+                                11,
+                            )
+                            threshold_bgr = cv2.cvtColor(thresholded, cv2.COLOR_GRAY2BGR)
+                            threshold_text, threshold_conf, threshold_boxes = self._run_easyocr_pass(
+                                reader, threshold_bgr, scale
+                            )
+                            threshold_score = _ocr_candidate_score(threshold_text, threshold_conf)
+                            if threshold_text and threshold_score > result_score:
+                                candidates.append((
+                                    "EasyOCR (threshold-enhanced)",
+                                    threshold_text,
+                                    threshold_conf,
+                                    threshold_boxes,
+                                ))
+                                result_score = _ocr_candidate_score(threshold_text, threshold_conf)
+            except Exception:
+                logger.exception("EasyOCR recognition failed; attempting other local OCR engines.")
+
+        if candidates:
+            best_easyocr = max(
+                candidates,
+                key=lambda item: _ocr_candidate_score(item[1], item[2]),
+            )
+            if self._is_confident_easyocr_result(
+                best_easyocr[1], best_easyocr[2], best_easyocr[3]
+            ):
+                return best_easyocr
+
+        try:
+            paddle_boxes, paddle_confidence = self._get_paddleocr().recognize(ocr_img, scale)
+            paddle_text = _assemble_ocr_lines(paddle_boxes)
+            if paddle_text:
+                candidates.append((
+                    "PaddleOCR PP-OCRv5",
+                    paddle_text,
+                    paddle_confidence,
+                    paddle_boxes,
+                ))
+        except Exception:
+            logger.exception("PP-OCRv5 recognition failed; using other local OCR engines.")
+
         try:
             raw_text, avg_conf, boxes = self._run_tesseract(ocr_img)
             if raw_text.strip():
-                return "Tesseract (fallback)", raw_text, avg_conf, boxes
+                candidates.append(("Tesseract", raw_text, avg_conf, boxes))
         except Exception as exc:
-            if easyocr_result is not None:
-                logger.warning("Tesseract fallback unavailable; retaining low-confidence EasyOCR output: %s", exc)
-                return easyocr_result
-            logger.warning("Tesseract OCR fallback failed: %s", exc)
-        if easyocr_result is not None:
-            return easyocr_result
+            logger.info("Optional Tesseract OCR is unavailable: %s", exc)
+
+        if candidates:
+            engine, raw_text, confidence, boxes = max(
+                candidates,
+                key=lambda item: _ocr_candidate_score(item[1], item[2]),
+            )
+            if confidence < 0.45 or len(re.findall(r"[A-Za-z0-9]", raw_text)) < 8:
+                engine = f"{engine} (low confidence)"
+            return engine, raw_text, confidence, boxes
         logger.error("OCR engines produced no readable text.")
         return "EasyOCR (degraded)", "", 0.0, []
 
@@ -327,7 +493,7 @@ class OCRNLPService:
         notes: List[str] = []
         nlp_ents = self._extract_nlp_entities(raw_text)
 
-        text_flat = re.sub(r"[ \t]+", " ", raw_text)
+        text_flat = re.sub(r"\s+", " ", raw_text).strip()
         lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
 
         def add_field(name: str, value: str, valid: bool, msg: str, conf_boost: float = 0.0) -> None:
@@ -344,12 +510,30 @@ class OCRNLPService:
 
         # Common field extraction helpers
         def find_label_value(patterns: List[str]) -> Optional[str]:
-            for pat in patterns:
-                m = re.search(pat, text_flat, flags=re.IGNORECASE | re.MULTILINE)
-                if m:
-                    val = m.group(1).strip(" :-|\t\n")
-                    if val:
-                        return val
+            flags = re.IGNORECASE | re.MULTILINE
+            for line in lines:
+                for pat in patterns:
+                    match = re.search(pat, line, flags=flags)
+                    if match and match.group(1).strip(" :-|\t\n"):
+                        return match.group(1).strip(" :-|\t\n")
+
+            label_only = re.compile(
+                r"^(?:name|applicant name|employee name|account holder|pay|"
+                r"aadhaar(?:\s*(?:no\.?|number))?|"
+                r"account(?:\s*(?:no\.?|number))?|acct\.?(?:\s*(?:no\.?|number))?|"
+                r"a/c(?:\s*(?:no\.?|number))?|ifsc(?:\s*code)?|"
+                r"closing balance|gross(?:\s*(?:pay|salary|earnings))?|"
+                r"net(?:\s*(?:pay|salary))?|deductions?)\s*[:\-]?$",
+                flags=re.IGNORECASE,
+            )
+            for index, line in enumerate(lines[:-1]):
+                if not line.endswith((":", "-")) and not label_only.fullmatch(line):
+                    continue
+                combined = f"{line} {lines[index + 1]}"
+                for pat in patterns:
+                    match = re.search(pat, combined, flags=flags)
+                    if match and match.group(1).strip(" :-|\t\n"):
+                        return match.group(1).strip(" :-|\t\n")
             return None
 
         # Dates
@@ -387,22 +571,27 @@ class OCRNLPService:
 
         # Name via label or spaCy PERSON entity
         name_val = find_label_value([
-            r"(?:Name|Applicant Name|Employee Name|Account Holder|Pay)\s*[:\-]\s*([A-Za-z][A-Za-z\s\.]{2,36})",
+            r"(?:Name|Applicant Name|Employee Name|Account Holder|Pay)\s*[:\-]\s*"
+            r"([A-Za-z][A-Za-z .'-]{1,40}?)\s*$",
         ])
         if not name_val and nlp_ents["PERSON"]:
             name_val = nlp_ents["PERSON"][0]
         if not name_val:
             # Heuristic fallback for card layouts without explicit "Name:" label
             for ln in lines:
-                if re.fullmatch(r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}", ln) and not any(
-                    kw in ln.lower() for kw in ("bank", "india", "income", "tax", "aadhaar", "slip", "form")
+                if re.fullmatch(r"(?:[A-Z][a-z]+|[A-Z]{2,})(?:\s+(?:[A-Z][a-z]+|[A-Z]{2,})){1,2}", ln) and not any(
+                    kw in ln.lower()
+                    for kw in (
+                        "bank", "india", "income", "tax", "aadhaar", "slip", "form",
+                        "government", "authority", "identification", "department", "permanent",
+                    )
                 ):
                     name_val = ln
                     break
 
         if name_val:
-            name_clean = re.sub(r"\s+", " ", name_val).strip()
-            name_ok = bool(re.fullmatch(r"[A-Za-z][A-Za-z\s\.]{2,40}", name_clean))
+            name_clean = re.sub(r"\s+", " ", name_val).strip(" .:-")
+            name_ok = bool(re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,40}", name_clean))
             add_field("Holder / Applicant Name", name_clean, name_ok, "Valid person name format" if name_ok else "Unexpected characters in name", 0.04)
 
         # Document-specific extraction & validation
@@ -583,6 +772,23 @@ class OCRNLPService:
         document_type_hint = infer_document_type_from_ocr_text(raw_text)
         extraction_class = document_type_hint or doc_class
         fields, notes, penalty = self._parse_and_validate_fields(extraction_class, raw_text, avg_conf)
+        try:
+            model_fields = self._field_extractor.extract(extraction_class, raw_text)
+            fields = self._merge_model_fields(fields, model_fields, raw_text, avg_conf)
+            if model_fields:
+                notes.append(
+                    "Local Qwen NLP assist added source-matched field candidates; verify them against the document."
+                )
+        except Exception as exc:
+            logger.exception("Local Qwen field extraction failed; retaining deterministic extraction.")
+            notes.append(
+                f"Local AI field extraction unavailable: {str(exc)[:200]}. "
+                "Deterministic OCR extraction was retained."
+            )
+        failed = sum(not item.valid for item in fields)
+        penalty = round(float(np.clip(failed / max(1, len(fields)), 0.0, 1.0)), 4)
+        if avg_conf < settings.OCR_CONF_THRESHOLD:
+            penalty = round(float(np.clip(penalty + 0.15, 0.0, 1.0)), 4)
         if document_type_hint:
             notes.insert(
                 0,
@@ -600,3 +806,80 @@ class OCRNLPService:
             text_boxes=boxes,
             document_type_hint=document_type_hint,
         )
+
+    @staticmethod
+    def _validate_model_field(field_name: str, value: str) -> Tuple[bool, str]:
+        compact = re.sub(r"\s+", "", value)
+        if field_name in ("PAN Number", "Employee PAN"):
+            valid = bool(re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", compact.upper()))
+            return valid, "Valid PAN format" if valid else "Extracted text does not match PAN format"
+        if field_name == "Aadhaar Number":
+            digits = re.sub(r"\D", "", value)
+            valid = verhoeff_valid(digits)
+            message = (
+                "Valid 12-digit Aadhaar (Verhoeff checksum passed)"
+                if valid
+                else "Aadhaar format or Verhoeff checksum failed"
+            )
+            return valid, message
+        if field_name == "IFSC Code":
+            valid = bool(re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", compact.upper()))
+            return valid, "Valid IFSC format" if valid else "Extracted text does not match IFSC format"
+        if field_name == "Account Number":
+            valid = bool(re.fullmatch(r"\d{9,18}", compact))
+            return valid, "Valid account number format" if valid else "Account number format mismatch"
+        if field_name in ("Date of Birth", "Cheque Date", "Statement Date", "Application Date", "Submission Date"):
+            try:
+                datetime.strptime(value.strip(), "%d/%m/%Y")
+                valid = True
+            except ValueError:
+                try:
+                    datetime.strptime(value.strip(), "%Y-%m-%d")
+                    valid = True
+                except ValueError:
+                    valid = False
+            return valid, "Valid date format" if valid else "Extracted text does not match a supported date format"
+        if field_name in (
+            "Cheque Amount (Numeric)", "Closing Balance", "Closing / Latest Amount",
+            "Gross Pay", "Deductions", "Net Pay", "Requested Loan Amount",
+        ):
+            amount = re.sub(r"[^\d.]", "", value)
+            try:
+                valid = float(amount) > 0
+            except ValueError:
+                valid = False
+            return valid, "Valid positive amount format" if valid else "Extracted text is not a positive amount"
+        if field_name == "Holder / Applicant Name":
+            valid = bool(re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,60}", value.strip()))
+            return valid, "Valid person-name format" if valid else "Name format needs manual review"
+        return bool(value.strip()), "Exact OCR-source match; visual verification recommended"
+
+    @classmethod
+    def _merge_model_fields(
+        cls,
+        fields: List[ExtractedFieldItem],
+        model_fields: List[Tuple[str, str]],
+        raw_text: str,
+        avg_confidence: float,
+    ) -> List[ExtractedFieldItem]:
+        merged = list(fields)
+        by_name = {item.field_name: index for index, item in enumerate(merged)}
+        for field_name, value in model_fields:
+            source_value = _find_verbatim_source_span(raw_text, value)
+            if not source_value:
+                continue
+            valid, message = cls._validate_model_field(field_name, source_value)
+            candidate = ExtractedFieldItem(
+                field_name=field_name,
+                value=source_value,
+                confidence=round(float(np.clip(avg_confidence, 0.05, 0.99)), 3),
+                valid=valid,
+                validation_message=f"{message}; copied from OCR text",
+            )
+            existing_index = by_name.get(field_name)
+            if existing_index is None:
+                merged.append(candidate)
+                by_name[field_name] = len(merged) - 1
+            elif not merged[existing_index].valid and candidate.valid:
+                merged[existing_index] = candidate
+        return [item for item in merged if item.field_name != "OCR Text Coverage"] if len(merged) > 1 else merged

@@ -253,8 +253,25 @@
       "note": "Catalog describes consented real payroll PDFs licensed for commercial training, but files are delivered by the vendor under request/license and are not downloadable from the repository. Payslips only; does not cover the seven target classes."
     }
   },
+  "pretrained_models": {
+    "siglip2_document_type_zero_shot": {
+      "source": "Google - SigLIP 2 Base",
+      "url": "https://huggingface.co/google/siglip2-base-patch16-224",
+      "revision": "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2",
+      "license": "Apache-2.0",
+      "weights_size_bytes": 1500800904,
+      "pretraining_data": "WebLI",
+      "use": "Pinned, local-only-at-inference zero-shot document type prompts; suggestions are uncalibrated and not production verdicts",
+      "evaluation": {
+        "dataset": "112 local IDRBT cheque scans, not used for model training",
+        "siglip2_cheque_recall": 0.9911,
+        "legacy_synthetic_vit_cheque_recall": 0.8304,
+        "note": "111/112 versus 93/112 predictions matched the known Cheque label. This one-class set measures cheque recall only; it cannot measure specificity or accuracy on the other six configured classes."
+      }
+    }
+  },
   "real_dataset_search": {
-    "checked_on": "2026-12-09",
+    "checked_on": "2026-12-10",
     "required_classes": [
       "PAN card",
       "Aadhaar card",
@@ -265,7 +282,7 @@
       "KYC form"
     ],
     "result": "No verified, openly licensed real-image dataset covering all seven classes and suitable for the intended use was identified.",
-    "training_policy": "Do not train or promote a real-document model without verified labels, permitted dataset terms, and source-disjoint test data."
+    "training_policy": "Do not train or promote a real-document model without verified labels, permitted dataset terms, and source-disjoint test data. SigLIP2 is available only as an uncalibrated pretrained zero-shot preview; the 112-cheque evaluation does not validate seven-class performance."
   },
   "external_root": "dataset/external",
   "classification_status": "synthetic_prototype_trained; real_world_validation_pending_real_labeled_data",

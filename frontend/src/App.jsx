@@ -16,6 +16,7 @@ export default function App() {
   const [metrics, setMetrics] = useState(null);
   const [documents, setDocuments] = useState([]);
   const [selectedDoc, setSelectedDoc] = useState(null);
+  const [processingError, setProcessingError] = useState('');
 
   const refreshAll = useCallback(async (actor, keepDocId = null) => {
     const [docs, workspaceHealth] = await Promise.all([
@@ -50,6 +51,42 @@ export default function App() {
       .finally(() => setReady(true));
   }, [refreshAll]);
 
+  useEffect(() => {
+    if (!user || !selectedDoc || !['QUEUED', 'PROCESSING'].includes(selectedDoc.status)) return undefined;
+
+    let active = true;
+    let timeoutId;
+    let retryCount = 0;
+    const poll = async () => {
+      try {
+        const latest = await api.getDocument(selectedDoc.id);
+        if (!active) return;
+        retryCount = 0;
+        setProcessingError('');
+        setSelectedDoc(latest);
+        if (latest.status === 'COMPLETED' || latest.status === 'FAILED') {
+          await refreshAll(user, latest.id);
+          return;
+        }
+        timeoutId = window.setTimeout(poll, 1200);
+      } catch (error) {
+        if (!active) return;
+        retryCount += 1;
+        if (retryCount >= 5) {
+          setProcessingError(`Unable to check analysis progress: ${error.message}`);
+          return;
+        }
+        timeoutId = window.setTimeout(poll, retryCount * 1000);
+      }
+    };
+
+    timeoutId = window.setTimeout(poll, 500);
+    return () => {
+      active = false;
+      window.clearTimeout(timeoutId);
+    };
+  }, [refreshAll, selectedDoc?.id, selectedDoc?.status, user]);
+
   const handleLogin = async (username, password) => {
     setStartupError('');
     const actor = await loginReviewer(username, password);
@@ -61,6 +98,7 @@ export default function App() {
   const handleLogout = () => {
     clearAuthSession();
     setUser(null);
+    setProcessingError('');
     setMetrics(null);
     setDocuments([]);
     setSelectedDoc(null);
@@ -68,11 +106,13 @@ export default function App() {
   };
 
   const handleSelectDoc = async (docId) => {
+    setProcessingError('');
     const detail = await api.getDocument(docId);
     setSelectedDoc(detail);
   };
 
   const handleUploaded = async (detail) => {
+    setProcessingError('');
     setSelectedDoc(detail);
     await refreshAll(user, detail.id);
   };
@@ -83,6 +123,7 @@ export default function App() {
   };
 
   const handleInspectFromQueue = async (docId) => {
+    setProcessingError('');
     const detail = await api.getDocument(docId);
     setSelectedDoc(detail);
     setActiveTab('intake');
@@ -129,7 +170,7 @@ export default function App() {
         )}
         {health?.models?.prototype_mode && (
           <div className="mb-5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-2.5 text-[12.5px] text-sky-950">
-            Prototype mode: current checkpoints were trained on synthetic-only data. Experimental classification and forgery previews are available for testing, not validated on real documents, and never make automated decisions. Verify every document manually.
+            Prototype mode: SigLIP2 offers generic zero-shot class suggestions; legacy ViT/forgery checkpoints use synthetic-only training. None is validated on real Indian documents or makes automated decisions. Verify every document manually.
           </div>
         )}
         {activeTab === 'intake' && (
@@ -141,6 +182,7 @@ export default function App() {
             onDecisionSubmitted={handleDecisionSubmitted}
             canReview={canReview}
             prototypeMode={Boolean(health?.models?.prototype_mode)}
+            processingError={processingError}
           />
         )}
         {activeTab === 'queue' && (

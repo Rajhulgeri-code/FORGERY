@@ -24,6 +24,8 @@ from backend.ml.classifier import ClassificationResult, DocumentClassifierServic
 from backend.ml.data_provenance import require_real_labeled_provenance
 from backend.ml.forensics import extract_forensic_maps, inspect_metadata
 from backend.ml.hybrid_detector import ForgeryAnalysisResult
+from backend.ml import local_document_ai
+from backend.ml.local_document_ai import LocalPaddleOCR, LocalQwenFieldExtractor
 from backend.ml.ocr_nlp import (
     ExtractedFieldItem,
     OCRExtractionResult,
@@ -84,6 +86,10 @@ def test_forensic_maps_and_metadata_detection():
 def test_pipeline_saves_forensic_maps_without_trained_models(tmp_path, monkeypatch):
     pipeline = VerificationPipeline.__new__(VerificationPipeline)
     pipeline.classifier = SimpleNamespace(is_trained=False, training_data_provenance="unreported")
+    def unavailable_zero_shot(_image):
+        raise OSError("pretrained weights unavailable for this test")
+
+    pipeline.zero_shot_classifier = SimpleNamespace(predict=unavailable_zero_shot)
     pipeline.forgery_detector = SimpleNamespace(is_trained=False, training_data_provenance="unreported")
     pipeline.ocr_nlp = SimpleNamespace(
         extract_and_validate=lambda _image, _doc_class: OCRExtractionResult(
@@ -121,10 +127,17 @@ def test_pipeline_shows_unvalidated_model_previews_but_requires_manual_review(tm
         is_trained=True,
         training_data_provenance="synthetic-only prototype",
         predict=lambda _image: ClassificationResult(
-            "Aadhaar card",
+            "Cheque",
             0.91,
-            {"Aadhaar card": 0.91, "PAN card": 0.09},
+            {"Cheque": 0.91, "PAN card": 0.09},
         ),
+    )
+    pipeline.zero_shot_classifier = SimpleNamespace(
+        predict=lambda _image: ClassificationResult(
+            "Aadhaar card",
+            0.71,
+            {"Aadhaar card": 0.71, "Cheque": 0.29},
+        )
     )
     pipeline.forgery_detector = SimpleNamespace(
         is_trained=True,
@@ -156,15 +169,44 @@ def test_pipeline_shows_unvalidated_model_previews_but_requires_manual_review(tm
     )
 
     assert result["classification"]["predicted_class"] == "Aadhaar card"
-    assert result["classification"]["confidence"] == 0.91
+    assert result["classification"]["confidence"] == 0.71
     assert result["forgery"]["fused_score_s"] == 0.84
     assert result["forgery"]["verdict"] == "PROTOTYPE_SCORE"
     assert result["routing"]["decision"] == "MANUAL_REVIEW"
     assert result["routing"]["requires_human_review"] is True
-    assert result["model_version"] == "prototype-preview-unvalidated"
+    assert result["model_version"] == "siglip2-zero-shot-preview"
     assert seen_ocr_classes == ["Unknown"]
     for artifact in ("heatmap.png", "overlay.png"):
         assert (tmp_path / "doc_prototype_preview" / artifact).is_file()
+
+
+def test_pipeline_uses_siglip_suggestion_without_a_classifier_checkpoint(tmp_path, monkeypatch):
+    pipeline = VerificationPipeline.__new__(VerificationPipeline)
+    pipeline.classifier = SimpleNamespace(is_trained=False, training_data_provenance="unreported")
+    pipeline.zero_shot_classifier = SimpleNamespace(
+        predict=lambda _image: ClassificationResult("Cheque", 0.62, {"Cheque": 0.62})
+    )
+    pipeline.forgery_detector = SimpleNamespace(is_trained=False, training_data_provenance="unreported")
+    pipeline.ocr_nlp = SimpleNamespace(
+        extract_and_validate=lambda _image, _doc_class: OCRExtractionResult(
+            engine_used="test",
+            raw_text="",
+            avg_confidence=0.0,
+        )
+    )
+    pipeline._update_prototype_mode()
+    monkeypatch.setattr(settings, "UPLOADS_DIR", tmp_path)
+
+    result = pipeline.process_document(
+        doc_id="doc_zero_shot_only",
+        file_bytes=_jpeg_bytes(_document_image()),
+        filename="document.jpg",
+    )
+
+    assert result["classification"]["predicted_class"] == "Cheque"
+    assert result["model_version"] == "siglip2-zero-shot-preview"
+    assert result["forgery"]["verdict"] == "UNAVAILABLE"
+    assert result["routing"]["decision"] == "MANUAL_REVIEW"
 
 
 def test_ocr_validation_rules():
@@ -208,12 +250,208 @@ def test_ocr_document_type_cues_are_specific_and_drive_field_extraction(monkeypa
             [],
         ),
     )
+    monkeypatch.setattr(service._field_extractor, "extract", lambda _doc_class, _text: [])
     result = service.extract_and_validate(np.zeros((320, 480, 3), dtype=np.uint8), "Cheque")
 
     assert result.document_type_hint == "Aadhaar card"
     assert any(field.field_name == "Aadhaar Number" for field in result.fields)
     assert not any(field.field_name == "Cheque Amount (Numeric)" for field in result.fields)
     assert result.consistency_notes[0].startswith("OCR document-type cue: Aadhaar card")
+
+
+def test_easyocr_reconstructs_reading_order_and_extracts_fields(monkeypatch):
+    class Reader:
+        def readtext(self, _image, detail, paragraph):
+            assert detail == 1
+            assert paragraph is False
+            return [
+                ([[80, 20], [150, 20], [150, 40], [80, 40]], "Dinesh", 0.96),
+                ([[10, 20], [65, 20], [65, 40], [10, 40]], "Name:", 0.97),
+                ([[160, 20], [230, 20], [230, 40], [160, 40]], "Hulgen", 0.93),
+                ([[90, 70], [220, 70], [220, 90], [90, 90]], "6440 1045 6218", 0.95),
+                ([[10, 70], [75, 70], [75, 90], [10, 90]], "Aadhaar", 0.96),
+            ]
+
+    service = OCRNLPService()
+    monkeypatch.setattr(
+        service,
+        "_get_paddleocr",
+        lambda: SimpleNamespace(
+            recognize=lambda _image, _scale: pytest.fail(
+                "PaddleOCR should be skipped for confident, structured EasyOCR text"
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_get_easyocr", lambda: Reader())
+    monkeypatch.setattr(
+        service,
+        "_run_tesseract",
+        lambda _image: pytest.fail(
+            "Tesseract should be skipped for confident, structured EasyOCR text"
+        ),
+    )
+    engine, raw_text, _confidence, _boxes = service.recognize_text(
+        np.zeros((320, 480, 3), dtype=np.uint8)
+    )
+
+    assert engine == "EasyOCR"
+    assert raw_text == "Name: Dinesh Hulgen\nAadhaar 6440 1045 6218"
+    fields, _notes, _penalty = service._parse_and_validate_fields(
+        "Aadhaar card", raw_text, avg_conf=0.95
+    )
+    extracted = {item.field_name: item.value for item in fields}
+    assert extracted["Holder / Applicant Name"] == "Dinesh Hulgen"
+    assert extracted["Aadhaar Number"] == "6440 1045 6218"
+
+
+def test_ocr_uses_paddle_fallback_when_easyocr_is_uncertain(monkeypatch):
+    class Reader:
+        def readtext(self, _image, detail, paragraph):
+            assert detail == 1
+            assert paragraph is False
+            return [([[10, 10], [80, 10], [80, 30], [10, 30]], "PAN ABCDE1234F", 0.2)]
+
+    paddle_calls = []
+    paddle_boxes = [{
+        "text": "PAN ABCDE1234F",
+        "conf": 0.98,
+        "bbox": [10, 10, 100, 20],
+    }]
+    service = OCRNLPService()
+    monkeypatch.setattr(
+        service,
+        "_get_paddleocr",
+        lambda: SimpleNamespace(
+            recognize=lambda _image, _scale: (
+                paddle_calls.append(True) or paddle_boxes,
+                0.98,
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_get_easyocr", lambda: Reader())
+    monkeypatch.setattr(
+        service,
+        "_run_tesseract",
+        lambda _image: (_ for _ in ()).throw(FileNotFoundError("tesseract unavailable")),
+    )
+
+    engine, raw_text, _confidence, _boxes = service.recognize_text(
+        np.zeros((320, 480, 3), dtype=np.uint8)
+    )
+
+    assert paddle_calls
+    assert engine == "PaddleOCR PP-OCRv5"
+    assert raw_text == "PAN ABCDE1234F"
+
+
+def test_local_ai_field_candidates_must_match_ocr_source():
+    fields = [
+        ExtractedFieldItem("PAN Number", "Not detected", 0.2, False, "Missing PAN"),
+    ]
+    merged = OCRNLPService._merge_model_fields(
+        fields,
+        [
+            ("PAN Number", "ABCDE1234F"),
+            ("Aadhaar Number", "1111 2222 3333"),
+        ],
+        "PAN Number: ABCDE1234F\nAadhaar Number: 6440 1045 6218",
+        0.9,
+    )
+    extracted = {item.field_name: item for item in merged}
+
+    assert extracted["PAN Number"].value == "ABCDE1234F"
+    assert extracted["PAN Number"].valid is True
+    assert "Aadhaar Number" not in extracted
+    assert LocalQwenFieldExtractor._field_pairs(
+        {"fields": {"name": "Dinesh Hulgen", "unknown field": "invented"}}
+    ) == [("Holder / Applicant Name", "Dinesh Hulgen")]
+    assert LocalPaddleOCR._parse_result(
+        SimpleNamespace(json={"res": {
+            "rec_texts": ["Name"],
+            "rec_scores": np.asarray([0.95]),
+            "rec_boxes": np.asarray([[10, 20, 50, 40]]),
+        }}),
+        scale=2.0,
+    ) == ([{"text": "Name", "conf": 0.95, "bbox": [5, 10, 20, 10]}], 0.95)
+
+
+def test_paddle_preloads_sklearn_openmp_runtime_on_windows(monkeypatch, tmp_path):
+    runtime_directory = tmp_path / "sklearn" / ".libs"
+    runtime_directory.mkdir(parents=True)
+    runtime_path = runtime_directory / "vcomp140.dll"
+    runtime_path.write_bytes(b"runtime")
+    loaded_runtime_paths = []
+    dll_directory_handles = []
+
+    monkeypatch.setattr(local_document_ai.sys, "platform", "win32")
+    monkeypatch.setattr(
+        local_document_ai,
+        "find_spec",
+        lambda _name: SimpleNamespace(origin=str(tmp_path / "sklearn" / "__init__.py")),
+    )
+    monkeypatch.setattr(
+        local_document_ai.os,
+        "add_dll_directory",
+        lambda path: dll_directory_handles.append(path) or object(),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        local_document_ai.ctypes,
+        "WinDLL",
+        lambda path: loaded_runtime_paths.append(path),
+        raising=False,
+    )
+
+    ocr = LocalPaddleOCR()
+    ocr._prepare_windows_runtime()
+
+    assert loaded_runtime_paths == [str(runtime_path)]
+    assert dll_directory_handles == [str(runtime_directory)]
+    assert len(ocr._windows_dll_handles) == 1
+
+
+def test_qwen_limits_fields_to_document_type_and_ocr_source(monkeypatch):
+    import torch
+
+    captured_payload = {}
+
+    class Tokenizer:
+        eos_token_id = 0
+
+        def apply_chat_template(self, messages, **_kwargs):
+            captured_payload.update(json.loads(messages[1]["content"]))
+            return "prompt"
+
+        def __call__(self, _prompt, **_kwargs):
+            return {"input_ids": torch.tensor([[1]])}
+
+        def decode(self, _tokens, **_kwargs):
+            return json.dumps({
+                "fields": {
+                    "PAN Number": "ABCDE1234F",
+                    "Employee ID": "EID1234567890",
+                }
+            })
+
+    class Model:
+        def generate(self, input_ids, **_kwargs):
+            return torch.cat((input_ids, torch.tensor([[2]])), dim=1)
+
+    extractor = LocalQwenFieldExtractor()
+    extractor._model = Model()
+    extractor._tokenizer = Tokenizer()
+    extractor._device = torch.device("cpu")
+    monkeypatch.setattr(extractor, "_load_model", lambda: None)
+
+    fields = extractor.extract(
+        "PAN card",
+        "PAN Number: ABCDE1234F\nEmployee ID: EID1234567890",
+    )
+
+    assert captured_payload["allowed_field_names"] == [
+        "Holder / Applicant Name", "Date of Birth", "PAN Number"
+    ]
+    assert fields == [("PAN Number", "ABCDE1234F")]
 
 
 def test_easyocr_requests_english_and_hindi(monkeypatch):
@@ -292,6 +530,11 @@ def test_ocr_keeps_low_confidence_easyocr_text_when_tesseract_is_unavailable(mon
             return [([[10, 10], [80, 10], [80, 30], [10, 30]], "PAN ABCDE1234F", 0.2)]
 
     service = OCRNLPService()
+    monkeypatch.setattr(
+        service,
+        "_get_paddleocr",
+        lambda: SimpleNamespace(recognize=lambda _image, _scale: ([], 0.0)),
+    )
     monkeypatch.setattr(service, "_get_easyocr", lambda: Reader())
     monkeypatch.setattr(
         service,
@@ -301,7 +544,7 @@ def test_ocr_keeps_low_confidence_easyocr_text_when_tesseract_is_unavailable(mon
 
     engine, raw_text, confidence, boxes = service.recognize_text(np.zeros((320, 480, 3), dtype=np.uint8))
 
-    assert engine == "EasyOCR"
+    assert engine == "EasyOCR (low confidence)"
     assert raw_text == "PAN ABCDE1234F"
     assert confidence == 0.2
     assert len(boxes) == 1

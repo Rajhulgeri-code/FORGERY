@@ -31,7 +31,7 @@ export default function TopKpiStrip({
     {
       label: 'Classification Preview',
       value: classificationPreviewAvailable ? 'Enabled' : 'Unavailable',
-      sub: classificationPreviewAvailable ? 'Experimental suggestion · manual review' : 'No classifier checkpoint',
+      sub: classificationPreviewAvailable ? 'SigLIP2 zero-shot · uncalibrated' : 'No model suggestion available',
       icon: CheckCircle2,
       tone: classificationPreviewAvailable ? 'text-amber-700 bg-amber-50' : 'text-slate-700 bg-slate-100',
     },
